@@ -1,0 +1,14 @@
+# Podman (and Docker) read this file from the build context root, which is the
+# repository root here. It keeps the build context small and stops local state
+# from leaking into the build cache.
+#
+# Local build output and downloaded tools.
+bin/
+# TLC model checker output.
+spec/states/
+# Git metadata and CI config are not needed to compile the binaries.
+.git/
+.github/
+# Kubernetes and kind manifests are not part of the image.
+deploy/k8s/
+deploy/kind/

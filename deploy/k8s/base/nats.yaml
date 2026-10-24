@@ -1,0 +1,87 @@
+# NATS with JetStream. The services use JetStream streams for the outbox
+# events: payments.>, claims.>, remittance.>, and checkout.> on their own
+# streams. Stream data lives in /data, which is a PVC, so events survive a pod
+# restart.
+apiVersion: v1
+kind: Service
+metadata:
+  name: nats
+  labels:
+    app: nats
+spec:
+  type: ClusterIP
+  selector:
+    app: nats
+  ports:
+    - name: client
+      port: 4222
+      targetPort: client
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: nats
+  labels:
+    app: nats
+spec:
+  # StatefulSet for the same reason as Postgres: one stable pod with one stable
+  # volume. JetStream keeps its state on disk, and a Deployment with a
+  # reattached volume would be less predictable.
+  serviceName: nats
+  replicas: 1
+  selector:
+    matchLabels:
+      app: nats
+  template:
+    metadata:
+      labels:
+        app: nats
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        # uid 1000 is the user that the nats image runs as. The number is set
+        # explicitly so runAsNonRoot can check it.
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: nats
+          image: docker.io/library/nats:2.11-alpine
+          imagePullPolicy: IfNotPresent
+          # The image entrypoint is nats-server, so these are its arguments.
+          #  -js: turn on JetStream. The services cannot create streams without it.
+          #  -sd /data: store JetStream data on the PVC, not in the container's
+          #    writable layer, which is lost on restart.
+          args: ["-js", "-sd", "/data", "-p", "4222"]
+          ports:
+            - name: client
+              containerPort: 4222
+          readinessProbe:
+            tcpSocket:
+              port: client
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi

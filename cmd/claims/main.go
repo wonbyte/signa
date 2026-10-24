@@ -32,6 +32,7 @@ import (
 	"github.com/wonbyte/signa/internal/idempotency"
 	"github.com/wonbyte/signa/internal/outbox"
 	claimsv1 "github.com/wonbyte/signa/internal/pb/claims/v1"
+	"github.com/wonbyte/signa/internal/telemetry"
 )
 
 // dsnEnv is the environment variable that holds the database DSN when the
@@ -65,10 +66,22 @@ type config struct {
 	publishInterval time.Duration
 	// publishBatch is the most outbox rows one publisher pass sends.
 	publishBatch int
+	// otlpEndpoint is the OTLP collector host:port. Empty means tracing is off.
+	otlpEndpoint string
+	// traceSampleRatio is the fraction of new root traces that are recorded, from 0 to 1.
+	traceSampleRatio float64
 }
 
 // natsEnv is the environment variable read when -nats-url is not given.
 const natsEnv = "NATS_URL"
+
+// otlpEnv is the environment variable read when -otlp-endpoint is not given. It
+// holds the OTLP collector as host:port. Empty leaves tracing off.
+const otlpEnv = "OTEL_EXPORTER_OTLP_ENDPOINT"
+
+// tracingFlushTimeout bounds the span flush at exit. Spans still queued after it
+// are dropped, so a dead collector cannot hold the process open.
+const tracingFlushTimeout = 5 * time.Second
 
 // eventSubjects is the subject filter of the claims stream. Every event the
 // service enqueues uses a claims.* topic, so one wildcard covers them all.
@@ -94,14 +107,22 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	slog.SetDefault(logger)
 
+	// Tracing is set up right after the logger, so every span uses the global
+	// provider from here on. flushTracing runs once run has returned, before exit.
+	flushTracing := setupTracing(cfg, logger)
+
 	// NotifyContext cancels ctx on the first SIGINT or SIGTERM. The shutdown
 	// path in run then runs once, and the stop function releases the signal
 	// registration.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := run(ctx, cfg, logger); err != nil {
-		logger.Error("claims: exiting", "error", err)
+	runErr := run(ctx, cfg, logger)
+	// Flush the queued spans before exiting. run has returned, so every request and
+	// loop span has ended. This runs before os.Exit, which skips defers.
+	flushTracing()
+	if runErr != nil {
+		logger.Error("claims: exiting", "error", runErr)
 		// os.Exit skips defers, so stop is not run by defer here. The process
 		// ends right after, which releases the signal registration too.
 		os.Exit(1)
@@ -124,6 +145,8 @@ func parseFlags(args []string, out io.Writer) (config, error) {
 	fs.StringVar(&cfg.streamName, "stream", "CLAIMS", "JetStream stream that stores claims.> events")
 	fs.DurationVar(&cfg.publishInterval, "publish-interval", time.Second, "time between outbox publisher passes")
 	fs.IntVar(&cfg.publishBatch, "publish-batch", 100, "most outbox rows one publisher pass sends")
+	fs.StringVar(&cfg.otlpEndpoint, "otlp-endpoint", "", "OTLP collector host:port (default: $"+otlpEnv+"; empty turns tracing off)")
+	fs.Float64Var(&cfg.traceSampleRatio, "trace-sample-ratio", 1.0, "fraction of new root traces recorded, from 0 to 1")
 
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
@@ -134,7 +157,47 @@ func parseFlags(args []string, out io.Writer) (config, error) {
 	if cfg.natsURL == "" {
 		cfg.natsURL = os.Getenv(natsEnv)
 	}
+	if cfg.otlpEndpoint == "" {
+		// The flag wins. The env var is the fallback, so a deployment can set tracing
+		// without changing the command line.
+		cfg.otlpEndpoint = os.Getenv(otlpEnv)
+	}
 	return cfg, nil
+}
+
+// setupTracing installs the tracer for the claims service and returns the function
+// that flushes its spans at exit. It is called right after the logger, so every
+// span from this point on uses the global provider. A refused config is logged and
+// the service runs without tracing: tracing must never stop the service from starting.
+//
+// Tracing is on only when an endpoint is set. The collector runs inside the cluster
+// next to the service, so the connection is plaintext (Insecure).
+func setupTracing(cfg config, logger *slog.Logger) func() {
+	shutdown, err := telemetry.Setup(context.Background(), telemetry.Config{
+		ServiceName: "claims",
+		Endpoint:    cfg.otlpEndpoint,
+		Insecure:    true,
+		SampleRatio: cfg.traceSampleRatio,
+	})
+	switch {
+	case err != nil:
+		logger.Error("claims: tracing refused, running without tracing", "error", err)
+	case cfg.otlpEndpoint == "":
+		logger.Info("claims: tracing disabled")
+	default:
+		logger.Info("claims: tracing enabled", "endpoint", cfg.otlpEndpoint, "sample_ratio", cfg.traceSampleRatio)
+	}
+
+	// The flush uses its own context, not the signal context. By the time it runs,
+	// the signal context is already cancelled, and a flush on it would drop every
+	// queued span. The timeout keeps a dead collector from holding up the exit.
+	return func() {
+		ctx, cancel := context.WithTimeout(context.Background(), tracingFlushTimeout)
+		defer cancel()
+		if err := shutdown(ctx); err != nil {
+			logger.Warn("claims: tracing flush failed", "error", err)
+		}
+	}
 }
 
 // run starts the service and blocks until ctx is done or the gRPC server fails.
@@ -225,7 +288,7 @@ func run(ctx context.Context, cfg config, logger *slog.Logger) error {
 	svc := claims.NewService(pool, cfg.keyTTL)
 	publisher := outbox.NewPublisher(pool, outbox.NewJetStreamSink(js), cfg.publishBatch, logger)
 
-	gs := grpc.NewServer()
+	gs := grpc.NewServer(telemetry.ServerOptions()...)
 	claimsv1.RegisterClaimsServiceServer(gs, claims.NewServer(svc, pool))
 
 	// Health: the empty name is the whole-server status, and the service name

@@ -1,0 +1,28 @@
+# kind cluster for local signa deployment. Use it with rootless Podman:
+#   KIND_EXPERIMENTAL_PROVIDER=podman kind create cluster --name signa \
+#     --config deploy/kind/kind-config.yaml
+# (make kind/up runs that command.)
+#
+# One control-plane node is enough for local use. The services are single
+# replicas and there is no workload that needs a separate worker.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    # extraPortMappings forwards a host port to a NodePort inside the kind node.
+    # The NodePort Services are defined in deploy/k8s/base:
+    #   checkout-nodeport  -> 30080  (host 8080, the checkout HTTP API)
+    #   jaeger-ui-nodeport -> 30686  (host 16686, the Jaeger UI)
+    #
+    # listenAddress 127.0.0.1 binds the host side to loopback only. Nothing on
+    # the LAN can reach the cluster. That is the right default for a laptop, and
+    # it matches the plaintext, trust-auth Postgres in the base.
+    extraPortMappings:
+      - containerPort: 30080
+        hostPort: 8080
+        listenAddress: "127.0.0.1"
+        protocol: TCP
+      - containerPort: 30686
+        hostPort: 16686
+        listenAddress: "127.0.0.1"
+        protocol: TCP

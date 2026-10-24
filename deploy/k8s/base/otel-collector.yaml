@@ -1,0 +1,109 @@
+# OpenTelemetry Collector. The services send OTLP traces here, and the collector
+# forwards them to Jaeger. Keeping the collector in between means the services
+# know one address and never need to know where traces are stored. Changing the
+# backend later means editing this file, not the services.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-collector-config
+data:
+  # The collector's config file. Read by the contrib image through --config below.
+  config.yaml: |
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            # Listen on all interfaces inside the pod. The Service below is what
+            # limits who can reach the port.
+            endpoint: 0.0.0.0:4317
+    processors:
+      # batch groups spans into larger requests. Fewer, bigger exports use less
+      # CPU and network than one request per span.
+      batch: {}
+    exporters:
+      # The otlp exporter (not the removed "jaeger" exporter) sends OTLP to
+      # Jaeger's own OTLP port, 4317.
+      otlp:
+        endpoint: jaeger.signa.svc:4317
+        # insecure: plain gRPC inside the cluster. TLS would need a certificate
+        # for Jaeger. That is out of scope for a local kind deployment.
+        tls:
+          insecure: true
+    service:
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [batch]
+          exporters: [otlp]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: otel-collector
+  labels:
+    app: otel-collector
+spec:
+  type: ClusterIP
+  selector:
+    app: otel-collector
+  ports:
+    - name: otlp-grpc
+      port: 4317
+      targetPort: otlp-grpc
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: otel-collector
+  labels:
+    app: otel-collector
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: otel-collector
+  template:
+    metadata:
+      labels:
+        app: otel-collector
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        # 10001 is the user the contrib collector image runs as. Set as a number
+        # so runAsNonRoot can verify it.
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: otel-collector
+          image: docker.io/otel/opentelemetry-collector-contrib:0.122.0
+          imagePullPolicy: IfNotPresent
+          # The image entrypoint is the collector binary. These arguments point it
+          # at the mounted config file.
+          args: ["--config=/etc/otelcol/config.yaml"]
+          ports:
+            - name: otlp-grpc
+              containerPort: 4317
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/otelcol
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            # kustomize rewrites this name to the hashed ConfigMap name, so a
+            # change to the config rolls the Deployment.
+            name: otel-collector-config

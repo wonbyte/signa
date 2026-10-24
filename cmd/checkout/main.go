@@ -30,6 +30,7 @@ import (
 	"github.com/wonbyte/signa/internal/outbox"
 	claimsv1 "github.com/wonbyte/signa/internal/pb/claims/v1"
 	paymentsv1 "github.com/wonbyte/signa/internal/pb/payments/v1"
+	"github.com/wonbyte/signa/internal/telemetry"
 )
 
 // dsnEnv is the environment variable that holds the database DSN when the
@@ -39,6 +40,14 @@ const dsnEnv = "CHECKOUT_DB_DSN"
 
 // natsEnv is the environment variable read when -nats-url is not given.
 const natsEnv = "NATS_URL"
+
+// otlpEnv is the environment variable read when -otlp-endpoint is not given. It
+// holds the OTLP collector as host:port. Empty leaves tracing off.
+const otlpEnv = "OTEL_EXPORTER_OTLP_ENDPOINT"
+
+// tracingFlushTimeout bounds the span flush at exit. Spans still queued after it
+// are dropped, so a dead collector cannot hold the process open.
+const tracingFlushTimeout = 5 * time.Second
 
 // paymentsEnv and claimsEnv are the environment variables read for the default
 // downstream addresses. They are not secrets, so they can sit in the flag
@@ -88,6 +97,10 @@ type config struct {
 	// sagaTimeout is the deadline of a new checkout. A saga still running past it
 	// is compensated (Saga.tla Timeout).
 	sagaTimeout time.Duration
+	// otlpEndpoint is the OTLP collector host:port. Empty means tracing is off.
+	otlpEndpoint string
+	// traceSampleRatio is the fraction of new root traces that are recorded, from 0 to 1.
+	traceSampleRatio float64
 }
 
 // main parses the flags, sets up the JSON logger and the signal context, and
@@ -110,14 +123,22 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	slog.SetDefault(logger)
 
+	// Tracing is set up right after the logger, so every span uses the global
+	// provider from here on. flushTracing runs once run has returned, before exit.
+	flushTracing := setupTracing(cfg, logger)
+
 	// NotifyContext cancels ctx on the first SIGINT or SIGTERM. The shutdown path
 	// in run then runs once, and the stop function releases the signal
 	// registration.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := run(ctx, cfg, logger); err != nil {
-		logger.Error("checkout: exiting", "error", err)
+	runErr := run(ctx, cfg, logger)
+	// Flush the queued spans before exiting. run has returned, so every request and
+	// loop span has ended. This runs before os.Exit, which skips defers.
+	flushTracing()
+	if runErr != nil {
+		logger.Error("checkout: exiting", "error", runErr)
 		// os.Exit skips defers, so stop is not run by defer here. The process
 		// ends right after, which releases the signal registration too.
 		os.Exit(1)
@@ -146,6 +167,8 @@ func parseFlags(args []string, out io.Writer) (config, error) {
 	fs.IntVar(&cfg.runBatch, "run-batch", 50, "most checkouts one runner pass advances")
 	fs.DurationVar(&cfg.callTimeout, "call-timeout", 5*time.Second, "timeout for one gRPC call to payments or claims")
 	fs.DurationVar(&cfg.sagaTimeout, "saga-timeout", 2*time.Minute, "deadline of a checkout; a saga still running past it is compensated")
+	fs.StringVar(&cfg.otlpEndpoint, "otlp-endpoint", "", "OTLP collector host:port (default: $"+otlpEnv+"; empty turns tracing off)")
+	fs.Float64Var(&cfg.traceSampleRatio, "trace-sample-ratio", 1.0, "fraction of new root traces recorded, from 0 to 1")
 
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
@@ -155,6 +178,11 @@ func parseFlags(args []string, out io.Writer) (config, error) {
 	}
 	if cfg.natsURL == "" {
 		cfg.natsURL = os.Getenv(natsEnv)
+	}
+	if cfg.otlpEndpoint == "" {
+		// The flag wins. The env var is the fallback, so a deployment can set tracing
+		// without changing the command line.
+		cfg.otlpEndpoint = os.Getenv(otlpEnv)
 	}
 	return cfg, nil
 }
@@ -166,6 +194,41 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// setupTracing installs the tracer for the checkout service and returns the function
+// that flushes its spans at exit. It is called right after the logger, so every
+// span from this point on uses the global provider. A refused config is logged and
+// the service runs without tracing: tracing must never stop the service from starting.
+//
+// Tracing is on only when an endpoint is set. The collector runs inside the cluster
+// next to the service, so the connection is plaintext (Insecure).
+func setupTracing(cfg config, logger *slog.Logger) func() {
+	shutdown, err := telemetry.Setup(context.Background(), telemetry.Config{
+		ServiceName: "checkout",
+		Endpoint:    cfg.otlpEndpoint,
+		Insecure:    true,
+		SampleRatio: cfg.traceSampleRatio,
+	})
+	switch {
+	case err != nil:
+		logger.Error("checkout: tracing refused, running without tracing", "error", err)
+	case cfg.otlpEndpoint == "":
+		logger.Info("checkout: tracing disabled")
+	default:
+		logger.Info("checkout: tracing enabled", "endpoint", cfg.otlpEndpoint, "sample_ratio", cfg.traceSampleRatio)
+	}
+
+	// The flush uses its own context, not the signal context. By the time it runs,
+	// the signal context is already cancelled, and a flush on it would drop every
+	// queued span. The timeout keeps a dead collector from holding up the exit.
+	return func() {
+		ctx, cancel := context.WithTimeout(context.Background(), tracingFlushTimeout)
+		defer cancel()
+		if err := shutdown(ctx); err != nil {
+			logger.Warn("checkout: tracing flush failed", "error", err)
+		}
+	}
 }
 
 // run starts the service and blocks until ctx is done or the HTTP server fails.
@@ -252,12 +315,16 @@ func run(ctx context.Context, cfg config, logger *slog.Logger) error {
 	// cannot fail on an unreachable peer; each RPC does its own connect and retry.
 	// Insecure transport is used because these are internal hops on a private
 	// network, the same as the payments and claims binaries serve them.
-	payConn, err := grpc.NewClient(cfg.paymentsAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	// dialOpts is shared by both clients. ClientOptions adds the tracing stats handler,
+	// which sends the trace context with each call, so a checkout span has the payments
+	// and claims spans beneath it.
+	dialOpts := append([]grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}, telemetry.ClientOptions()...)
+	payConn, err := grpc.NewClient(cfg.paymentsAddr, dialOpts...)
 	if err != nil {
 		return fmt.Errorf("checkout: dial payments %s: %w", cfg.paymentsAddr, err)
 	}
 	defer func() { _ = payConn.Close() }()
-	claimConn, err := grpc.NewClient(cfg.claimsAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	claimConn, err := grpc.NewClient(cfg.claimsAddr, dialOpts...)
 	if err != nil {
 		return fmt.Errorf("checkout: dial claims %s: %w", cfg.claimsAddr, err)
 	}
@@ -288,9 +355,12 @@ func run(ctx context.Context, cfg config, logger *slog.Logger) error {
 	}
 	handler := checkout.NewHandler(store, kick, cfg.sagaTimeout, logger)
 
+	// The telemetry wrapper is the outermost layer. It starts the server span for each
+	// request before the logging and recovery middleware in Routes run, so the span
+	// covers the whole request and the logger can read its trace id.
 	httpSrv := &http.Server{
 		Addr:              cfg.httpAddr,
-		Handler:           handler.Routes(),
+		Handler:           telemetry.HTTPHandler(handler.Routes()),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}

@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"go.opentelemetry.io/otel/trace"
 )
 
 // This file is the HTTP/JSON edge of the checkout service. It only parses
@@ -428,7 +430,8 @@ func (sw *statusWriter) Write(b []byte) (int, error) {
 }
 
 // logRequests is the request logging middleware. After each request it logs the
-// method, the path, the status and the duration with slog. The idempotency key
+// method, the path, the status and the duration with slog, and the trace id when
+// a span is active. The idempotency key
 // and the body are not logged: the key can be a sensitive client value and the
 // body holds member data.
 func logRequests(logger *slog.Logger, next http.Handler) http.Handler {
@@ -436,12 +439,19 @@ func logRequests(logger *slog.Logger, next http.Handler) http.Handler {
 		start := time.Now()
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(sw, r)
-		logger.Info("checkout: request",
+		attrs := []any{
 			"method", r.Method,
 			"path", r.URL.Path,
 			"status", sw.status,
 			"duration", time.Since(start).String(),
-		)
+		}
+		// The span is on r's context: the telemetry wrapper sits outside this middleware
+		// and starts it. The trace id ties this line to the trace in the collector. With
+		// tracing off the span context is invalid, so the field is left out.
+		if sc := trace.SpanContextFromContext(r.Context()); sc.IsValid() {
+			attrs = append(attrs, "trace_id", sc.TraceID().String())
+		}
+		logger.Info("checkout: request", attrs...)
 	})
 }
 

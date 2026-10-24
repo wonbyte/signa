@@ -1,0 +1,94 @@
+# Containerfile for all signa services. One file builds any of them: pick the
+# service with --build-arg SERVICE=<name>, where <name> is one of payments,
+# claims, checkout, remittance (each has a directory under cmd/).
+#
+# The file is a Containerfile (the name Podman uses by default) but it is plain
+# Dockerfile syntax, so Docker can build it too: docker build -f <this file>.
+#
+# Build example (run from the repository root, because the build context must
+# be the root so that go.mod and cmd/ are visible):
+#   podman build -f deploy/containers/Containerfile --build-arg SERVICE=payments \
+#     -t docker.io/signa/payments:dev .
+
+# ------------------------------------------------------------------------------
+# Stage 1: build a static binary.
+# ------------------------------------------------------------------------------
+
+# Full registry name (docker.io/...) on every FROM. Podman refuses or prompts for
+# short names unless the registry search list is configured, and a full name
+# works the same everywhere.
+#
+# The tag matches the "go" line in go.mod (go 1.27.3), so the image toolchain is
+# the one the module asks for and no toolchain download is needed.
+FROM docker.io/library/golang:1.27.3 AS build
+
+# SERVICE selects which cmd/<name> package to build. ARG values are only visible
+# inside the stage that declares them, so this must come after FROM.
+ARG SERVICE
+
+# Build settings for the whole stage.
+#  - GOTOOLCHAIN=local: never download a different Go toolchain from the network
+#    during the build. The image already has the right one, and a download would
+#    make builds depend on the network and on proxy settings inside the build.
+#  - CGO_ENABLED=0: the binary links no C libraries, so it can run in the
+#    distroless "static" image, which has no libc.
+#  - GOOS=linux: explicit, so the output is Linux even if the build is started
+#    from another OS.
+ENV GOTOOLCHAIN=local \
+    CGO_ENABLED=0 \
+    GOOS=linux
+
+WORKDIR /src
+
+# Copy only the module files first and download the dependencies. Docker and
+# Podman cache each layer, and this layer changes only when go.mod or go.sum
+# changes. That way editing Go source does not download all modules again.
+COPY go.mod go.sum ./
+RUN go mod download
+
+# Now copy the rest of the source. Changing any Go file invalidates this layer
+# and the build below, but not the download layer above.
+COPY . .
+
+# Fail with a clear message when SERVICE was not given. Without this check, an
+# empty SERVICE would produce "./cmd/" and a confusing build error.
+RUN if [ -z "${SERVICE}" ]; then \
+      echo "build-arg SERVICE is required (payments, claims, checkout or remittance)" >&2; \
+      exit 1; \
+    fi
+
+# Build the binary.
+#  - -trimpath: removes local file-system paths from the binary, so the same
+#    source builds the same bytes on any machine.
+#  - -ldflags='-s -w': drops the symbol table and DWARF debug data. This makes the
+#    binary smaller. Stack traces still show function names and line numbers
+#    from the Go runtime's own tables.
+#  - The output goes to a fixed path, /out/app, not /out/${SERVICE}. The runtime
+#    stage copies it to a fixed path too, because ENTRYPOINT in exec form cannot
+#    expand build args. So the runtime stage needs no ARG at all.
+RUN mkdir -p /out && \
+    go build -trimpath -ldflags='-s -w' -o /out/app ./cmd/${SERVICE}
+
+# ------------------------------------------------------------------------------
+# Stage 2: the runtime image.
+# ------------------------------------------------------------------------------
+
+# distroless/static has no shell, no package manager and no libc. It holds only
+# CA certificates, time zone data and a passwd entry. That leaves very little for
+# an attacker to use. The ":nonroot" tag sets the default user to uid 65532.
+FROM gcr.io/distroless/static-debian12:nonroot
+
+# Copy the single binary to a fixed path, so the ENTRYPOINT below does not depend
+# on which service was built.
+COPY --from=build /out/app /usr/local/bin/app
+
+# Run as a numeric uid instead of the name "nonroot". Kubernetes
+# runAsNonRoot: true has to prove that the image is not root, and it can only
+# do that from a number. With a name it fails with CreateContainerConfigError.
+# 65532 is the uid of the distroless nonroot user.
+USER 65532:65532
+
+# Exec form, so the process is PID 1 and receives SIGTERM directly and the
+# service can shut down its gRPC and HTTP servers cleanly. Flags such as
+# -db-dsn come from the pod's args or env, not from the image.
+ENTRYPOINT ["/usr/local/bin/app"]

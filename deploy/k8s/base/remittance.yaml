@@ -1,0 +1,153 @@
+# remittance: gRPC service on 50053. It consumes claims events from the CLAIMS
+# JetStream stream and applies them to its own database.
+#
+# Extra startup wait: remittance must not start before the CLAIMS stream exists.
+# The claims service creates that stream at startup (cmd/claims/main.go), so this
+# pod waits for claims to accept connections on 50052 before it starts. Without
+# the wait, remittance would crash-loop until claims was up. Kubernetes would restart it, but the
+# wait keeps the logs clean and the restart count at zero.
+#
+# Otherwise it uses the same startup order as payments (see payments.yaml).
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: remittance
+  labels:
+    app: remittance
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: remittance
+  template:
+    metadata:
+      labels:
+        app: remittance
+    spec:
+      # Pod-level: every container runs as uid 65532, the distroless nonroot uid
+      # from the Containerfile. runAsNonRoot is checked against that number.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: wait-deps
+          # busybox has "nc". nc -z only checks whether a TCP connection opens and
+          # sends no data. That is enough to know that Postgres and NATS are up.
+          image: docker.io/library/busybox:1.37.0
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              for t in postgres.signa.svc:5432 nats.signa.svc:4222 claims.signa.svc:50052; do
+                host=${t%:*}
+                port=${t#*:}
+                until nc -z -w 2 "$host" "$port"; do
+                  echo "waiting for $t"
+                  sleep 2
+                done
+                echo "$t is up"
+              done
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+        - name: migrate
+          # The official migrate image. Its entrypoint is the migrate binary, so
+          # the args below are its command line. $(REMITTANCE_DB_DSN) is expanded by
+          # kubelet from the env block, not by a shell.
+          image: docker.io/migrate/migrate:v4.20.1
+          imagePullPolicy: IfNotPresent
+          args:
+            - -path=/migrations
+            - -database=$(REMITTANCE_DB_DSN)
+            - up
+          env:
+            - name: REMITTANCE_DB_DSN
+              value: postgres://postgres@postgres.signa.svc:5432/signa_remittance?sslmode=disable
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: migrations
+              mountPath: /migrations
+              readOnly: true
+      containers:
+        - name: remittance
+          # signa/remittance:dev is the image built by make containers/build. The
+          # overlay sets the tag. The pull policy is IfNotPresent so that kind
+          # uses the image loaded by make kind/load and does not try a registry.
+          image: signa/remittance:dev
+          imagePullPolicy: IfNotPresent
+          # No args: the flags default to :50053 and to $NATS_URL. The DSN comes
+          # from the env below, because the flag fallback reads $REMITTANCE_DB_DSN.
+          env:
+            - name: REMITTANCE_DB_DSN
+              value: postgres://postgres@postgres.signa.svc:5432/signa_remittance?sslmode=disable
+            - name: NATS_URL
+              value: nats://nats.signa.svc:4222
+            # OTEL_EXPORTER_OTLP_ENDPOINT needs the http:// scheme. The OTel SDK
+            # reads it as a URL. A bare host:port would be parsed incorrectly.
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.signa.svc:4317
+            - name: OTEL_SERVICE_NAME
+              value: remittance
+          ports:
+            - name: grpc
+              containerPort: 50053
+          readinessProbe:
+            # kubelet's native gRPC probe, Kubernetes 1.24 and later. The service
+            # registers the standard gRPC health service, so an empty service name
+            # checks the whole server.
+            grpc:
+              port: 50053
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            # The root file system is read-only. The service writes nothing to it,
+            # and a read-only root stops a compromised process from changing its
+            # own binary or config.
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            # Go's runtime and some libraries use /tmp. The emptyDir gives it a
+            # writable place without making the whole root writable.
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: migrations
+          configMap:
+            name: migrations-remittance
+        - name: tmp
+          emptyDir: {}
