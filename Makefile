@@ -98,3 +98,13 @@ audit:
 .PHONY: test
 test:
 	go test -race ./...
+
+# ==================================================================================== #
+# PROTO
+# ==================================================================================== #
+
+## proto/gen: lint and generate Go code from proto/ into internal/pb
+.PHONY: proto/gen
+proto/gen:
+	buf lint
+	buf generate
