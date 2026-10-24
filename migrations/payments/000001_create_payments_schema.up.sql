@@ -27,12 +27,17 @@ CREATE TABLE payments (
     authorized   bigint      NOT NULL CHECK (authorized >= 0),
     captured     bigint      NOT NULL DEFAULT 0 CHECK (captured >= 0),
     refunded     bigint      NOT NULL DEFAULT 0 CHECK (refunded >= 0),
+    -- released is hold money given back to the patient when the hold
+    -- expires (S9). The hold balance is authorized - captured - released.
+    released     bigint      NOT NULL DEFAULT 0 CHECK (released >= 0),
     expires_at   timestamptz NOT NULL,
     captured_at  timestamptz,
     created_at   timestamptz NOT NULL DEFAULT now(),
     updated_at   timestamptz NOT NULL DEFAULT now(),
     -- S4: money flows in order.
     CONSTRAINT payments_order_chk CHECK (captured <= authorized AND refunded <= captured),
+    -- A hold cannot be both captured and released beyond what was authorized.
+    CONSTRAINT payments_hold_chk CHECK (captured + released <= authorized),
     -- S9b: a capture never lands after the hold expired.
     CONSTRAINT payments_capture_in_time_chk CHECK (captured_at IS NULL OR captured_at <= expires_at)
 );

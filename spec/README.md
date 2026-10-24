@@ -36,7 +36,7 @@ three.
 | S1 | Same idempotency key, same reply. Retries never run the work twice. | invariant | Payments | `internal/idempotency` | `UNIQUE (key)` on idempotency table |
 | S2 | Ledger and remit rows are never updated or deleted. | action invariant | Payments, Remittance | `internal/payments/ledger_test.go` | `REVOKE UPDATE, DELETE` on ledger tables; trigger that raises |
 | S3 | Every transaction nets to zero in the ledger. | invariant | Payments | `internal/payments/ledger_test.go` | `CHECK` via deferred constraint trigger |
-| S3b | Reported amounts equal ledger sums. | invariant | Payments | `internal/payments/payment_test.go` | none; amounts are a projection of the ledger |
+| S3b | Reported amounts equal ledger sums. In code: `hold = authorized - captured - released`, `pharmacy = captured - refunded`, `patient = refunded + released - authorized`. | invariant | Payments | `internal/payments/service_test.go` | `CHECK (captured + released <= authorized)` |
 | S4 | `captured <= authorized` and `refunded <= captured`. | invariant | Payments | `internal/payments/payment_test.go` | `CHECK (captured <= authorized AND refunded <= captured)` |
 | S5 | An event reaches the broker only if its business change committed. | invariant | Outbox | `internal/outbox/outbox_test.go` | outbox row written in the same transaction; FK to the business row |
 | S6 | Every committed event is eventually applied by the consumer. | liveness | Outbox | `internal/outbox/publisher_test.go` | none; needs the publisher loop to run |
@@ -79,6 +79,13 @@ The proofs depend on these. Break one and the proof no longer applies.
 6. Every step and every compensate is idempotent under the saga id. (S7, S8)
 7. `expires_at` checks use `now()` from Postgres with the row locked. (S9b)
 8. Money is integer minor units. (S3, S10)
+
+## Known gaps between spec and code
+
+- `Payments.tla` does not model expiry. The code has a `released` amount
+  that only the sweeper writes (hold -> patient when a hold expires). So
+  the code's S3b has a `released` term the spec does not. Expiry is proved
+  on its own in `Expiry.tla`. Folding the two into one spec is a later task.
 
 ## Fairness assumptions
 
