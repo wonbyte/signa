@@ -1,6 +1,6 @@
 # Jaeger all-in-one: collector, storage and UI in one process, with in-memory
 # storage. Good enough for local debugging. Traces are lost when the pod
-# restarts, which is acceptable for kind and is not a production setup.
+# restarts, which is acceptable for a local cluster and is not a production setup.
 apiVersion: v1
 kind: Service
 metadata:
@@ -23,7 +23,7 @@ spec:
       targetPort: ui
 ---
 # NodePort for the Jaeger UI, so a browser on the host can open it without
-# port-forward. The kind config maps the host port 16686 to NodePort 30686.
+# port-forward: NodePort 30686. `make minikube/url` prints the URL.
 apiVersion: v1
 kind: Service
 metadata:

@@ -1,4 +1,4 @@
-# Postgres for LOCAL use only (kind on Podman).
+# Postgres for LOCAL use only (minikube on rootless Podman).
 #
 # ============================================================================
 # WARNING: POSTGRES_HOST_AUTH_METHOD=trust below lets ANY client connect as ANY
@@ -109,7 +109,7 @@ spec:
             # The name is the generated one, for example postgres-init-<hash>.
             # kustomize rewrites it to match the generated ConfigMap.
             name: postgres-init
-  # The PVC template gives the data volume 1Gi. Local kind uses the default
+  # The PVC template gives the data volume 1Gi. Local minikube uses the default
   # local-path storage class. ReadWriteOnce is enough for one replica.
   volumeClaimTemplates:
     - metadata:

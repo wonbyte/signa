@@ -20,9 +20,10 @@ spec:
       port: 8080
       targetPort: http
 ---
-# NodePort for the checkout API, so a host client can reach it at
-# http://localhost:8080 through the kind port mapping (kind-config.yaml maps host
-# 8080 to NodePort 30080).
+# NodePort for the checkout API (30080). `make minikube/url` prints the URL
+# minikube exposes for it. With rootless Podman the node IP may not be
+# reachable from the host; then `kubectl port-forward` is the way in (see
+# deploy/README.md).
 apiVersion: v1
 kind: Service
 metadata:
@@ -122,8 +123,9 @@ spec:
               readOnly: true
       containers:
         - name: checkout
-          # Built by make containers/build and loaded into kind by make kind/load.
-          # IfNotPresent so kind uses the loaded image and does not try a registry.
+          # Built by make containers/build and loaded by make minikube/load.
+          # IfNotPresent so the node uses the loaded image and does not try a
+          # registry.
           image: signa/checkout:dev
           imagePullPolicy: IfNotPresent
           env:

@@ -1,8 +1,8 @@
-# Local deployment: kind on rootless Podman
+# Local deployment: minikube on rootless Podman
 
 This runs the whole signa stack on your machine: Postgres, NATS, the OpenTelemetry
 collector, Jaeger, and the four services (payments, claims, remittance, checkout).
-It uses a kind cluster. kind runs Kubernetes inside a container, and here that
+It uses minikube. minikube runs Kubernetes inside a container, and here that
 container is started by rootless Podman, so no root access and no Docker daemon
 are needed.
 
@@ -11,16 +11,21 @@ setup anywhere but your machine. The cloud setup uses Cloud SQL with IAM.
 
 ## What you need
 
-- Rootless Podman, working on your machine (`podman info` runs and shows
-  `rootless: true`).
-- kind (https://kind.sigs.k8s.io). The Makefile calls `kind`.
+- Rootless Podman, working on your machine (`podman info` shows `rootless: true`).
+- cgroup v2 with delegation. minikube needs it for rootless mode. Check with
+  `cat /sys/fs/cgroup/cgroup.controllers` (must list cpu, memory, pids). On
+  WSL2 this means systemd is on in `/etc/wsl.conf` (`[boot] systemd=true`).
+- minikube (https://minikube.sigs.k8s.io). The Makefile calls `minikube`.
 - kubectl.
 - kustomize (5.x). The Makefile calls it.
 - kubeconform, only for `make k8s/validate`.
 - make, and the Go toolchain if you want to run the tests.
 
-kind needs Podman's network and cgroup setup. If `kind create cluster` fails,
-check `podman info` for rootless cgroup v2, and the kind docs for "Podman".
+From the minikube docs: the podman driver is experimental; rootless mode is
+opt-in with `minikube config set rootless true`; with rootless Podman the
+recommended container runtime is containerd. `make minikube/up` does all of
+that. If `minikube start` fails, run `minikube logs` and check `podman info`
+for `cgroupVersion: v2`.
 
 ## Steps
 
@@ -30,38 +35,37 @@ Run every command from the repository root.
 
        make k8s/validate
 
-   This renders the kind overlay with kustomize and checks it with kubeconform.
+   This renders the minikube overlay with kustomize and checks it with kubeconform.
 
-2. Build the four images with Podman:
+2. Build the images:
 
        make containers/build
 
-   Each image is built from `deploy/containers/Containerfile` with the service
-   name passed as `--build-arg SERVICE=...`. The images are tagged
-   `docker.io/signa/<service>:dev`. The full name is on purpose: it is the name
-   kind's containerd uses for `signa/<service>:dev`, so the pods find the images.
+   Four images, one per service, tagged `docker.io/signa/<service>:dev`. The full
+   name matters: containerd inside the node resolves a bare `signa/<service>:dev`
+   to `docker.io/...`, so the pods find the images.
 
-3. Create the cluster:
+3. Start the cluster:
 
-       make kind/up
+       make minikube/up
 
-   This runs `kind create cluster` with `KIND_EXPERIMENTAL_PROVIDER=podman`, which
-   tells kind to use Podman instead of Docker. The cluster is named `signa`, and
-   its config maps host ports 8080 and 16686 to the cluster.
+   This runs `minikube start -p signa --driver=podman --container-runtime=containerd`
+   after setting `rootless true`. The profile is named `signa`, and kubectl gets a
+   context with the same name. The first start downloads the node image.
 
-4. Load the images into the cluster:
+4. Load the images into the node:
 
-       make kind/load
+       make minikube/load
 
-   The cluster cannot see images in your Podman store, so each image is saved to
-   a tar file under `bin/images/` and loaded into the cluster with
-   `kind load image-archive`. Run this again after every `make containers/build`.
+   Each image is saved with `podman save` to `bin/images/<service>.tar` and
+   imported with `minikube image load <file>`. Run this again after every
+   `make containers/build`.
 
 5. Deploy:
 
-       make kind/deploy
+       make minikube/deploy
 
-   This renders `deploy/k8s/overlays/kind` with kustomize and applies it with
+   This renders `deploy/k8s/overlays/minikube` with kustomize and applies it with
    kubectl. The build uses `--load-restrictor LoadRestrictionsNone` because the
    migration files live at the repository root and kustomize would otherwise
    refuse to read them. For the same reason `kubectl apply -k` is not used here.
@@ -76,9 +80,23 @@ Run every command from the repository root.
    `migrate up` does nothing. A pod in `Init:` state is waiting for one of these,
    not broken. `kubectl -n signa logs <pod> -c migrate` shows what it did.
 
+7. Reach the services from your machine. The simple way that always works:
+
+       kubectl -n signa port-forward svc/checkout 8080:8080 &
+       kubectl -n signa port-forward svc/jaeger 16686:16686 &
+
+   The other way is the NodePorts (30080 for checkout, 30686 for Jaeger):
+
+       make minikube/url
+
+   This prints `http://<node ip>:<port>`. With rootless Podman the node IP is
+   often not reachable from the host, because rootless container networks are
+   not routed. If the URL does not answer, use port-forward.
+
 ## Use the checkout API
 
-The checkout API is on http://localhost:8080 (NodePort 30080 in the cluster).
+The examples below assume the port-forward from step 7, so the checkout API is on
+http://localhost:8080.
 
 Each POST needs an `Idempotency-Key` header. If the same key is sent again with
 the same body, the server returns the existing checkout instead of starting a new
@@ -111,14 +129,10 @@ That is the saga working, not a deployment fault.
 
 ## Open the Jaeger UI
 
-Open http://localhost:16686 in a browser. Pick a service (payments, claims,
-checkout, remittance) in the Service box, then Find Traces. The services send
-traces to the OpenTelemetry collector, and the collector sends them to Jaeger.
-
-If the NodePort mapping is not working, port-forward instead:
-
-    kubectl -n signa port-forward svc/jaeger 16686:16686
-    kubectl -n signa port-forward svc/checkout 8080:8080
+Open http://localhost:16686 in a browser (port-forward from step 7). Pick a
+service (payments, claims, checkout, remittance) in the Service box, then Find
+Traces. The services send traces to the OpenTelemetry collector, and the
+collector sends them to Jaeger.
 
 ## Useful commands
 
@@ -128,22 +142,21 @@ If the NodePort mapping is not working, port-forward instead:
 
 ## Tear down
 
-    make kind/down
+    make minikube/down
 
 This deletes the cluster and everything in it, including the Postgres and NATS
-volumes. The next `make kind/up` starts from an empty database.
+volumes. The next `make minikube/up` starts from an empty database.
 
 Changing the database creation script or the migrations for an existing cluster:
 the Postgres init script runs only on an empty data directory, so the database
-volume must be recreated (`make kind/down` then `make kind/up`). Migrations are
+volume must be recreated (`make minikube/down` then `make minikube/up`). Migrations are
 applied on each pod start, so a new migration file needs only a redeploy.
 
 ## Files
 
 - `deploy/containers/Containerfile`: one build file for all four services.
 - `.containerignore` (repository root): keeps the build context small.
-- `deploy/kind/kind-config.yaml`: the kind cluster and its port mappings.
 - `deploy/k8s/base/`: the manifests. Postgres, NATS, the collector, Jaeger, and
   the four services.
-- `deploy/k8s/overlays/kind/`: the local overlay. It sets the image names and tags.
+- `deploy/k8s/overlays/minikube/`: the local overlay. It sets the image names and tags.
 - `migrations/`: the SQL files. The base embeds them in ConfigMaps.

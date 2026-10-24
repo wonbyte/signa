@@ -1,4 +1,4 @@
-# kind overlay: the local cluster on rootless Podman. It builds on the base and
+# minikube overlay: the local cluster on rootless Podman. It builds on the base and
 # only pins the image names and tags the Makefile builds and loads.
 #
 # The images are tagged signa/<service>:dev. The images field rewrites the

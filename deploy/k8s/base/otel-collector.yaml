@@ -26,7 +26,7 @@ data:
       otlp:
         endpoint: jaeger.signa.svc:4317
         # insecure: plain gRPC inside the cluster. TLS would need a certificate
-        # for Jaeger. That is out of scope for a local kind deployment.
+        # for Jaeger. That is out of scope for a local deployment.
         tls:
           insecure: true
     service:

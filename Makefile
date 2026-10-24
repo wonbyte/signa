@@ -117,18 +117,25 @@ proto/gen:
 # ==================================================================================== #
 
 # Local deployment: the four service images are built with Podman and loaded into
-# a kind cluster that also runs on rootless Podman. The steps are in
-# deploy/README.md. Each kind command sets KIND_EXPERIMENTAL_PROVIDER=podman on
-# its own line, so kind uses Podman and no other target sees the variable.
+# a minikube cluster that runs on rootless Podman. The steps are in
+# deploy/README.md.
+#
+# minikube docs (https://minikube.sigs.k8s.io/docs/drivers/podman/):
+#   - Rootless Podman is opt-in: `minikube config set rootless true`. Without
+#     it minikube runs Podman with sudo.
+#   - With rootless Podman the recommended runtime is containerd, and the
+#     host needs cgroup v2 with delegation (same as rootless Docker).
+#   - The podman driver is marked experimental.
 #
 # DEPLOY_SERVICES is the list of cmd/<name> packages that have an image.
-# KIND_CLUSTER is the kind cluster name, which is also the kubectl context name
-# (kind-signa) that kind writes when the cluster is created.
+# MINIKUBE_PROFILE names the cluster; minikube also writes a kubectl context
+# with that name when the cluster starts.
 DEPLOY_SERVICES = payments claims checkout remittance
-KIND_CLUSTER = signa
+MINIKUBE_PROFILE = signa
+MINIKUBE = minikube -p $(MINIKUBE_PROFILE)
 
-# IMAGE_DIR holds the image archives that kind/load writes before importing them.
-# It lives under bin/, which is git-ignored, so archives are never committed.
+# IMAGE_DIR holds the image archives that minikube/load writes before importing
+# them. It lives under bin/, which is git-ignored, so archives are never committed.
 IMAGE_DIR = bin/images
 
 ## containers/build: build the four service images with podman (see deploy/README.md)
@@ -139,43 +146,54 @@ containers/build:
 		podman build -f deploy/containers/Containerfile --build-arg SERVICE=$$svc -t docker.io/signa/$$svc:dev . || exit 1; \
 	done
 
-## kind/up: create the kind cluster on podman from deploy/kind/kind-config.yaml
-.PHONY: kind/up
-kind/up:
-	KIND_EXPERIMENTAL_PROVIDER=podman kind create cluster --name $(KIND_CLUSTER) --config deploy/kind/kind-config.yaml
+## minikube/up: start the minikube cluster on rootless podman with containerd
+# `config set rootless true` is global minikube config, not per profile, and is
+# idempotent. containerd is the runtime the docs recommend for rootless Podman
+# (cri-o is recommended only for rootful). The sizes are enough for the stack
+# plus the collector and Jaeger; raise them if pods are evicted.
+.PHONY: minikube/up
+minikube/up:
+	minikube config set rootless true
+	$(MINIKUBE) start --driver=podman --container-runtime=containerd --cpus=4 --memory=6g
 
-## kind/load: copy the built images into the kind node (podman save, then kind load image-archive)
-# kind load docker-image does not work with podman, so the images go through a
-# tar archive. image-archive takes a file path, which is the documented form for
-# podman. A pipe from /dev/stdin is avoided because kind opens the path itself.
-#
-# The archive is saved in docker-archive format, which is what the kind node's
-# containerd imports most reliably. The tag is the full docker.io name that
-# containers/build set, so it matches the image name the pods ask for (a bare
+## minikube/load: copy the built images into the minikube node (podman save, then minikube image load)
+# `minikube image load` reads a local daemon with --daemon, which means Docker.
+# With Podman the reliable path is an archive: `minikube image load file.tar`
+# (the docs list ARCHIVE as an accepted input). The tag is the full docker.io
+# name that containers/build set, so it matches what the pods ask for (a bare
 # signa/<svc>:dev means docker.io/signa/<svc>:dev to containerd).
-.PHONY: kind/load
-kind/load:
+.PHONY: minikube/load
+minikube/load:
 	@mkdir -p $(IMAGE_DIR)
 	@for svc in $(DEPLOY_SERVICES); do \
 		echo "Loading $$svc..."; \
 		podman save --format docker-archive -o $(IMAGE_DIR)/$$svc.tar docker.io/signa/$$svc:dev || exit 1; \
-		KIND_EXPERIMENTAL_PROVIDER=podman kind load image-archive $(IMAGE_DIR)/$$svc.tar --name $(KIND_CLUSTER) || exit 1; \
+		$(MINIKUBE) image load $(IMAGE_DIR)/$$svc.tar || exit 1; \
 	done
 
-## kind/deploy: render the kind overlay with kustomize and apply it to the cluster
+## minikube/deploy: render the minikube overlay with kustomize and apply it to the cluster
 # --load-restrictor LoadRestrictionsNone lets the base read ../../../migrations.
 # That is why "kubectl apply -k" is not used here: it cannot pass this flag.
-# kustomize is the one tool this target needs besides kubectl.
-.PHONY: kind/deploy
-kind/deploy:
-	kustomize build --load-restrictor LoadRestrictionsNone deploy/k8s/overlays/kind | kubectl apply -f -
+# kubectl uses the context minikube wrote at start (the profile name).
+.PHONY: minikube/deploy
+minikube/deploy:
+	kustomize build --load-restrictor LoadRestrictionsNone deploy/k8s/overlays/minikube | kubectl --context $(MINIKUBE_PROFILE) apply -f -
 
-## kind/down: delete the kind cluster and everything in it
-.PHONY: kind/down
-kind/down:
-	KIND_EXPERIMENTAL_PROVIDER=podman kind delete cluster --name $(KIND_CLUSTER)
+## minikube/url: print the host URLs of the checkout API and the Jaeger UI
+# `minikube service --url` prints http://<node ip>:<nodeport>. With rootless
+# Podman the node IP is often not reachable from the host (rootless networks
+# are not routed); then use `kubectl port-forward` as deploy/README.md shows.
+.PHONY: minikube/url
+minikube/url:
+	$(MINIKUBE) service checkout-nodeport -n signa --url
+	$(MINIKUBE) service jaeger-ui-nodeport -n signa --url
 
-## k8s/validate: render the kind overlay and check it with kustomize and kubeconform (no cluster needed)
+## minikube/down: delete the minikube cluster and everything in it
+.PHONY: minikube/down
+minikube/down:
+	$(MINIKUBE) delete
+
+## k8s/validate: render the minikube overlay and check it with kustomize and kubeconform (no cluster needed)
 # Needs no cluster, but kubeconform fetches Kubernetes schemas over the network
 # on first use. The render goes to bin/k8s/rendered.yaml first, so a kustomize
 # failure stops the target before kubeconform runs. Plain sh has no pipefail, so
@@ -184,5 +202,5 @@ kind/down:
 .PHONY: k8s/validate
 k8s/validate:
 	@mkdir -p bin/k8s
-	kustomize build --load-restrictor LoadRestrictionsNone deploy/k8s/overlays/kind > bin/k8s/rendered.yaml
+	kustomize build --load-restrictor LoadRestrictionsNone deploy/k8s/overlays/minikube > bin/k8s/rendered.yaml
 	kubeconform -strict -summary -kubernetes-version 1.31.0 bin/k8s/rendered.yaml

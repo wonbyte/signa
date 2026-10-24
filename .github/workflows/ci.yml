@@ -96,7 +96,7 @@ jobs:
         run: go test -race -count=1 ./...
 
       # The manifests must render and pass schema validation on every push,
-      # so a broken deploy/ never waits for someone to run kind.
+      # so a broken deploy/ never waits for someone to start minikube.
       - name: Validate Kubernetes manifests
         run: make k8s/validate
 

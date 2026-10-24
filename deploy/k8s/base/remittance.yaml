@@ -97,8 +97,9 @@ spec:
       containers:
         - name: remittance
           # signa/remittance:dev is the image built by make containers/build. The
-          # overlay sets the tag. The pull policy is IfNotPresent so that kind
-          # uses the image loaded by make kind/load and does not try a registry.
+          # overlay sets the tag. The pull policy is IfNotPresent so that the
+          # node uses the image loaded by make minikube/load and does not try
+          # a registry.
           image: signa/remittance:dev
           imagePullPolicy: IfNotPresent
           # No args: the flags default to :50053 and to $NATS_URL. The DSN comes
