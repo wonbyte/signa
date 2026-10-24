@@ -27,8 +27,11 @@ CREATE INDEX outbox_unpublished_idx ON outbox (id) WHERE published_at IS NULL;
 
 -- S6b: consumer side. The effect of an event and this row are written in
 -- one transaction. A duplicate delivery hits the primary key and is skipped.
+-- The key includes the consumer name, so two consumers in the same
+-- database can each apply the same event once.
 CREATE TABLE inbox (
-    event_id    uuid        PRIMARY KEY,
+    event_id    uuid        NOT NULL,
     consumer    text        NOT NULL,
-    applied_at  timestamptz NOT NULL DEFAULT now()
+    applied_at  timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (event_id, consumer)
 );

@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/wonbyte/signa/internal/idempotency"
+	"github.com/wonbyte/signa/internal/outbox"
 )
 
 // This file implements the three client operations of the payments service:
@@ -184,7 +185,7 @@ func (s *Service) Authorize(ctx context.Context, idemKey string, amount int64, t
 	// HashRequest, so it cannot be confused with another request.
 	hash := requestHash("authorize", nil, amount)
 
-	return s.runOperation(ctx, idemKey, hash, func(tx pgx.Tx) (Result, error) {
+	return s.runOperation(ctx, "authorize", idemKey, hash, func(tx pgx.Tx) (Result, error) {
 		// A new random id is created inside the transaction. A retry that
 		// replays the stored Result never reaches this point, so it never
 		// makes a second id.
@@ -239,7 +240,7 @@ func (s *Service) Capture(ctx context.Context, idemKey string, id PaymentID, amo
 
 	hash := requestHash("capture", id[:], amount)
 
-	return s.runOperation(ctx, idemKey, hash, func(tx pgx.Tx) (Result, error) {
+	return s.runOperation(ctx, "capture", idemKey, hash, func(tx pgx.Tx) (Result, error) {
 		// Lock the payment row. Other writers to this payment wait here until
 		// this transaction ends, so the guards below see the amounts the last
 		// committed writer left (design fact 7).
@@ -320,7 +321,7 @@ func (s *Service) Refund(ctx context.Context, idemKey string, id PaymentID, amou
 
 	hash := requestHash("refund", id[:], amount)
 
-	return s.runOperation(ctx, idemKey, hash, func(tx pgx.Tx) (Result, error) {
+	return s.runOperation(ctx, "refund", idemKey, hash, func(tx pgx.Tx) (Result, error) {
 		// Lock the payment row, as Capture does, so the refund guard sees the
 		// captured and refunded amounts that the last committed writer left.
 		p, err := lockPayment(ctx, tx, id)
@@ -382,7 +383,53 @@ func (s *Service) Refund(ctx context.Context, idemKey string, id PaymentID, amou
 //
 // hash is the request hash that Claim compares with the stored one. A key
 // reused for a different request gives idempotency.ErrRequestMismatch.
-func (s *Service) runOperation(ctx context.Context, idemKey string, hash []byte, work func(tx pgx.Tx) (Result, error)) (Result, error) {
+// Topics of the events the payments service publishes. The subject is
+// payments.payment.<op>. Consumers subscribe to payments.payment.> for all.
+const (
+	TopicPaymentAuthorized = "payments.payment.authorized"
+	TopicPaymentCaptured   = "payments.payment.captured"
+	TopicPaymentRefunded   = "payments.payment.refunded"
+	TopicPaymentExpired    = "payments.payment.expired"
+)
+
+// PaymentEvent is the JSON payload of every payments.payment.* event. It
+// carries the full state after the change, not a delta, so a consumer that
+// sees events out of order or twice can still converge on the latest state
+// (see spec/README.md, design fact 9).
+type PaymentEvent struct {
+	// Op is "authorize", "capture", "refund" or "expire".
+	Op string `json:"op"`
+	// IdempotencyKey is the client key for client ops, or the system txn id
+	// ("expire:<payment id>") for the sweeper. It equals the ledger txn_id.
+	IdempotencyKey string `json:"idempotency_key"`
+	PaymentID      string `json:"payment_id"`
+	Status         Status `json:"status"`
+	Authorized     int64  `json:"authorized"`
+	Captured       int64  `json:"captured"`
+	Refunded       int64  `json:"refunded"`
+	Released       int64  `json:"released"`
+}
+
+// enqueuePaymentEvent writes one outbox row for a state change, inside the
+// same transaction as the change (design fact 3, S5). If the transaction
+// rolls back, the event goes with it. The publisher sends it later (S6).
+func enqueuePaymentEvent(ctx context.Context, tx pgx.Tx, topic string, ev PaymentEvent) error {
+	body, err := json.Marshal(ev)
+	if err != nil {
+		return fmt.Errorf("payments: encode event: %w", err)
+	}
+	_, err = outbox.Enqueue(ctx, tx, outbox.Event{
+		Topic:       topic,
+		AggregateID: ev.PaymentID,
+		Payload:     body,
+	})
+	if err != nil {
+		return fmt.Errorf("payments: enqueue event: %w", err)
+	}
+	return nil
+}
+
+func (s *Service) runOperation(ctx context.Context, op string, idemKey string, hash []byte, work func(tx pgx.Tx) (Result, error)) (Result, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return Result{}, fmt.Errorf("payments.Service: begin: %w", err)
@@ -408,6 +455,25 @@ func (s *Service) runOperation(ctx context.Context, idemKey string, hash []byte,
 	res, err := work(tx)
 	if err != nil {
 		return Result{}, err
+	}
+
+	// A successful change gets an outbox event in the same transaction
+	// (design fact 3). A rejection changed nothing, so it publishes nothing.
+	// A replayed key (handled above) publishes nothing either: the event was
+	// written when the key first ran, so a retry cannot double-publish.
+	if !res.Rejected {
+		err := enqueuePaymentEvent(ctx, tx, "payments.payment."+opPastTense(op), PaymentEvent{
+			Op:             op,
+			IdempotencyKey: idemKey,
+			PaymentID:      res.PaymentID.String(),
+			Status:         res.Status,
+			Authorized:     res.Authorized,
+			Captured:       res.Captured,
+			Refunded:       res.Refunded,
+		})
+		if err != nil {
+			return Result{}, fmt.Errorf("payments.Service: %w", err)
+		}
 	}
 
 	// Store the Result under the key before commit (design fact 1). A
@@ -523,4 +589,20 @@ func readDBClock(ctx context.Context, tx pgx.Tx) (time.Time, error) {
 		return time.Time{}, fmt.Errorf("payments.readDBClock: %w", err)
 	}
 	return now, nil
+}
+
+// opPastTense maps an operation name to the word used in its topic. It is
+// a tiny table, not string surgery, so a typo fails a test instead of
+// creating a new subject.
+func opPastTense(op string) string {
+	switch op {
+	case "authorize":
+		return "authorized"
+	case "capture":
+		return "captured"
+	case "refund":
+		return "refunded"
+	default:
+		return op
+	}
 }

@@ -38,9 +38,9 @@ three.
 | S3 | Every transaction nets to zero in the ledger. | invariant | Payments | `internal/payments/ledger_test.go` | `CHECK` via deferred constraint trigger |
 | S3b | Reported amounts equal ledger sums. In code: `hold = authorized - captured - released`, `pharmacy = captured - refunded`, `patient = refunded + released - authorized`. | invariant | Payments | `internal/payments/service_test.go` | `CHECK (captured + released <= authorized)` |
 | S4 | `captured <= authorized` and `refunded <= captured`. | invariant | Payments | `internal/payments/payment_test.go` | `CHECK (captured <= authorized AND refunded <= captured)` |
-| S5 | An event reaches the broker only if its business change committed. | invariant | Outbox | `internal/outbox/outbox_test.go` | outbox row written in the same transaction; FK to the business row |
+| S5 | An event reaches the broker only if its business change committed. | invariant | Outbox | `internal/outbox/outbox_test.go`, `internal/payments/events_test.go` | outbox row written in the same transaction |
 | S6 | Every committed event is eventually applied by the consumer. | liveness | Outbox | `internal/outbox/publisher_test.go` | none; needs the publisher loop to run |
-| S6b | A duplicate delivery never applies the effect twice. | invariant | Outbox | `internal/outbox/inbox_test.go` | `PRIMARY KEY (event_id)` on inbox table |
+| S6b | A duplicate delivery never applies the effect twice. | invariant | Outbox | `internal/outbox/inbox_test.go` | `PRIMARY KEY (event_id, consumer)` on inbox table |
 | S7 | A running saga ends in Done or Compensated. | liveness | Saga | `internal/checkout/saga_test.go` | none; needs the orchestrator loop to run |
 | S8 | Compensated means every step is undone at its service. Done means every step is done. | invariant | Saga | `internal/checkout/saga_test.go` | step status enum; `CHECK` on saga terminal state |
 | S9 | A pending hold past `expires_at` is eventually expired. | liveness | Expiry | `internal/payments/sweeper_test.go` | none; needs the sweeper to run |
@@ -79,6 +79,10 @@ The proofs depend on these. Break one and the proof no longer applies.
 6. Every step and every compensate is idempotent under the saga id. (S7, S8)
 7. `expires_at` checks use `now()` from Postgres with the row locked. (S9b)
 8. Money is integer minor units. (S3, S10)
+9. Events are at-least-once and unordered. Two publisher replicas use
+   `SKIP LOCKED`, so events of one payment can arrive out of order. Every
+   event carries the full state after the change, and consumers dedupe by
+   `(event_id, consumer)` in the inbox. (S6, S6b)
 
 ## Known gaps between spec and code
 

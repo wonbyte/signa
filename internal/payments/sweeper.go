@@ -258,8 +258,26 @@ func (s *Sweeper) ExpireHold(ctx context.Context, id PaymentID) (bool, error) {
 		}
 	}
 
-	// Step 6: commit. The status change, the released amount and the ledger
-	// rows become visible together, or not at all (design fact 1).
+	// Step 6: queue the expired event in the same transaction (design fact
+	// 3). Released is the whole remaining hold because step 2 only lets an
+	// authorized hold through, and a hold is expired once.
+	err = enqueuePaymentEvent(ctx, tx, TopicPaymentExpired, PaymentEvent{
+		Op:             "expire",
+		IdempotencyKey: expireTxnPrefix + id.String(),
+		PaymentID:      id.String(),
+		Status:         StatusExpired,
+		Authorized:     p.Authorized,
+		Captured:       p.Captured,
+		Refunded:       p.Refunded,
+		Released:       p.Released + remaining,
+	})
+	if err != nil {
+		return false, fmt.Errorf("payments.Sweeper.ExpireHold: %w", err)
+	}
+
+	// Step 7: commit. The status change, the released amount, the ledger
+	// rows and the event become visible together, or not at all (design
+	// fact 1).
 	if err := tx.Commit(ctx); err != nil {
 		return false, fmt.Errorf("payments.Sweeper.ExpireHold: commit %s: %w", id, err)
 	}
