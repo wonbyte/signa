@@ -121,8 +121,10 @@ spec:
               value: postgres://postgres@postgres.signa.svc:5432/signa_payments?sslmode=disable
             - name: NATS_URL
               value: nats://nats.signa.svc:4222
-            # OTEL_EXPORTER_OTLP_ENDPOINT needs the http:// scheme. The OTel SDK
-            # reads it as a URL. A bare host:port would be parsed incorrectly.
+            # OTEL_EXPORTER_OTLP_ENDPOINT is the URL form the OTel spec uses. The
+            # http:// scheme means plaintext inside the cluster. internal/telemetry
+            # also accepts a bare host:port; the URL is used here because it is
+            # the standard spelling of this variable.
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: http://otel-collector.signa.svc:4317
             - name: OTEL_SERVICE_NAME

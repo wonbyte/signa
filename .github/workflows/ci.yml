@@ -50,6 +50,8 @@ jobs:
           go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
           go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
           go install github.com/nats-io/nats-server/v2@latest
+          go install sigs.k8s.io/kustomize/kustomize/v5@latest
+          go install github.com/yannh/kubeconform/cmd/kubeconform@latest
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
       # GitHub service containers cannot pass command-line flags, and
@@ -92,6 +94,26 @@ jobs:
 
       - name: Test with race detector
         run: go test -race -count=1 ./...
+
+      # The manifests must render and pass schema validation on every push,
+      # so a broken deploy/ never waits for someone to run kind.
+      - name: Validate Kubernetes manifests
+        run: make k8s/validate
+
+  # containers: the Containerfile targets Podman but is Docker-compatible, and
+  # the runner has Docker. Building every service proves the recipe (module
+  # download layer, static build, distroless runtime) without a registry push.
+  containers:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service: [payments, claims, checkout, remittance]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build --build-arg SERVICE=${{ matrix.service }} -f deploy/containers/Containerfile -t signa/${{ matrix.service }}:ci .
+      - name: Image starts and prints help
+        run: docker run --rm signa/${{ matrix.service }}:ci -help 2>&1 | head -5
 
   # spec: every TLA+ model must pass TLC. Java is the only requirement.
   spec:
