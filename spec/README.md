@@ -104,7 +104,7 @@ Each spec was broken on purpose once to confirm TLC catches it:
 | Payments | replay of stored reply | S1 violated |
 | Outbox | send only from outbox | S5 violated |
 | Saga | fence on compensate | NoLateExec violated |
-| Claims | (none yet) | -- |
+| Claims | duplicate-bill guard | C4 violated |
 | Payments | expiry guard in capture | S9b violated |
 | Remittance | bound check in remit | S10 violated |
 
