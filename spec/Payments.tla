@@ -11,6 +11,11 @@
 (*   S9  Expiry          -- an authorized hold past its time is expired    *)
 (*   S9b No late capture -- captured_at <= expires_at, never both          *)
 (*                                                                         *)
+(* void is the client-side twin of expire: the saga calls it to release    *)
+(* a hold now instead of waiting for the sweeper. It is always accepted    *)
+(* and releases whatever is still on hold, which may be nothing, so a      *)
+(* compensation can call it without knowing the exact state (S8 fence).    *)
+(*                                                                         *)
 (* Time: now is the Postgres clock. Every time check (Capture, Expire)     *)
 (* reads it inside the transaction with the row locked (design fact 7),    *)
 (* so clock skew between pods does not exist in this model.                *)
@@ -37,7 +42,7 @@ CONSTANTS Keys,     \* idempotency keys the client may use
           TTL,      \* how long a hold lives after authorize
           MaxTime,  \* clock bound so the model is finite
           NONE      \* model value: "no request" / "no reply yet"
-Ops == {"authorize", "capture", "refund"}
+Ops == {"authorize", "capture", "refund", "void"}
 Results == {"ok", "rejected"}
 Accounts == {"patient", "hold", "pharmacy"}
 
@@ -49,7 +54,7 @@ VARIABLES
   authorized, \* Int  amount authorized on the single payment in this model
   captured,   \* Int
   refunded,   \* Int
-  released,   \* Int  hold money given back to the patient on expiry (S9)
+  released,   \* Int  hold money given back to the patient on expiry or void
   expired,    \* BOOLEAN  the sweeper has expired the hold
   now,        \* Nat  the Postgres clock
   expiresAt,  \* Nat  deadline set by authorize; 0 before authorize
@@ -98,14 +103,22 @@ TxnSum(k) == SumSeq(SelectSeq(ledger, LAMBDA r : r.txn = k))
 \* Balance of one account.
 Bal(a) == SumSeq(SelectSeq(ledger, LAMBDA r : r.acct = a))
 
+\* Money still on hold.
+Remaining == authorized - captured - released
+
 \* Business guard. This is the S4 check done inside the DB transaction.
 Allowed(op, amt) ==
   CASE op = "authorize" -> authorized = 0
+    \* capture spends from what is still on hold, not from the original
+    \* authorization. TLC found the difference: authorize, void, capture
+    \* passed the old guard and overspent the hold (S4).
     [] op = "capture"   -> authorized > 0 /\ ~expired /\ now <= expiresAt
-                           /\ captured + amt <= authorized
+                           /\ amt <= Remaining
     [] op = "refund"    -> refunded + amt <= captured
+    [] op = "void"      -> authorized > 0
 
-\* Double-entry rows for one operation. Each pair sums to zero.
+\* Double-entry rows for one operation. Each pair sums to zero. void moves
+\* whatever is left on hold; when nothing is left it writes no rows.
 Rows(k, op, amt) ==
   CASE op = "authorize" -> << [txn |-> k, acct |-> "patient",  amt |-> -amt],
                               [txn |-> k, acct |-> "hold",     amt |->  amt] >>
@@ -113,6 +126,9 @@ Rows(k, op, amt) ==
                               [txn |-> k, acct |-> "pharmacy", amt |->  amt] >>
     [] op = "refund"    -> << [txn |-> k, acct |-> "pharmacy", amt |-> -amt],
                               [txn |-> k, acct |-> "patient",  amt |->  amt] >>
+    [] op = "void"      -> IF Remaining = 0 THEN <<>>
+                           ELSE << [txn |-> k, acct |-> "hold",    amt |-> -Remaining],
+                                   [txn |-> k, acct |-> "patient", amt |->  Remaining] >>
 
 -----------------------------------------------------------------------------
 (* Client and network *)
@@ -155,13 +171,14 @@ Deliver(k) ==
        /\ authorized' = IF r.op = "authorize" THEN authorized + r.amt ELSE authorized
        /\ captured'   = IF r.op = "capture"   THEN captured + r.amt   ELSE captured
        /\ refunded'   = IF r.op = "refund"    THEN refunded + r.amt   ELSE refunded
+       /\ released'   = IF r.op = "void"      THEN released + Remaining ELSE released
        \* authorize sets the deadline from the DB clock; the first capture
        \* stamps captured_at from the same clock.
        /\ expiresAt'  = IF r.op = "authorize" THEN now + TTL ELSE expiresAt
        /\ capturedAt' = IF r.op = "capture" /\ capturedAt = 0 THEN now ELSE capturedAt
        /\ resp' = [resp EXCEPT ![k] = "ok"]
        /\ seen' = [seen EXCEPT ![k] = @ \cup {"ok"}]
-       /\ UNCHANGED <<req, inflight, released, expired, now>>
+       /\ UNCHANGED <<req, inflight, expired, now>>
      ELSE
        \* Rejected. Still stored so a retry gets the same answer.
        /\ resp' = [resp EXCEPT ![k] = "rejected"]
@@ -182,12 +199,12 @@ Tick ==
 \* one transaction, under the same row lock a capture would take, so
 \* Capture and Expire can never both win (S9b).
 Expire ==
-  /\ authorized > 0 /\ captured = 0 /\ ~expired
+  /\ authorized > 0 /\ captured = 0 /\ ~expired /\ Remaining > 0
   /\ now > expiresAt
   /\ expired' = TRUE
-  /\ released' = authorized
-  /\ ledger' = ledger \o << [txn |-> "expire", acct |-> "hold",    amt |-> -authorized],
-                            [txn |-> "expire", acct |-> "patient", amt |->  authorized] >>
+  /\ released' = released + Remaining
+  /\ ledger' = ledger \o << [txn |-> "expire", acct |-> "hold",    amt |-> -Remaining],
+                            [txn |-> "expire", acct |-> "patient", amt |->  Remaining] >>
   /\ UNCHANGED <<req, inflight, resp, seen, authorized, captured, refunded, now, expiresAt, capturedAt>>
 
 Next ==
@@ -228,7 +245,7 @@ S4_Order ==
 \* S9: an authorized hold past its deadline is eventually expired, unless a
 \* capture lands first (then there is nothing to expire).
 S9_Expires ==
-  (authorized > 0 /\ captured = 0 /\ now > expiresAt) ~> (expired \/ captured > 0)
+  (authorized > 0 /\ captured = 0 /\ now > expiresAt) ~> (expired \/ captured > 0 \/ Remaining = 0)
 
 \* S9b: a capture never lands after the deadline, and an expired hold has
 \* nothing captured. Never both.

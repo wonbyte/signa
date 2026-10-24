@@ -13,7 +13,8 @@ import (
 // The state moves forward only:
 //
 //	authorized -> captured -> refunded
-//	authorized -> expired
+//	authorized -> expired   (sweeper, after expires_at)
+//	authorized -> voided    (client, before any capture)
 //
 // A payment is "captured" after its first capture even if more of the hold
 // is still open. It is "refunded" after its first refund even if only part
@@ -30,6 +31,8 @@ const (
 	// StatusExpired means the hold passed expires_at with nothing captured
 	// and the sweeper released it (S9).
 	StatusExpired Status = "expired"
+	// StatusVoided means the client released the hold before any capture.
+	StatusVoided Status = "voided"
 )
 
 // ErrPaymentNotFound is returned when no payment has the given id.

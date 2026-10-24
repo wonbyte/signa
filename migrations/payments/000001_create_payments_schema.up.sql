@@ -23,12 +23,13 @@ CREATE INDEX idempotency_keys_expires_at_idx ON idempotency_keys (expires_at);
 -- the CHECKs below are S4 and S9b.
 CREATE TABLE payments (
     id           uuid        PRIMARY KEY,
-    status       text        NOT NULL CHECK (status IN ('authorized', 'captured', 'refunded', 'expired')),
+    status       text        NOT NULL CHECK (status IN ('authorized', 'captured', 'refunded', 'expired', 'voided')),
     authorized   bigint      NOT NULL CHECK (authorized >= 0),
     captured     bigint      NOT NULL DEFAULT 0 CHECK (captured >= 0),
     refunded     bigint      NOT NULL DEFAULT 0 CHECK (refunded >= 0),
     -- released is hold money given back to the patient when the hold
-    -- expires (S9). The hold balance is authorized - captured - released.
+    -- expires (S9) or is voided. The hold balance is
+    -- authorized - captured - released.
     released     bigint      NOT NULL DEFAULT 0 CHECK (released >= 0),
     expires_at   timestamptz NOT NULL,
     captured_at  timestamptz,

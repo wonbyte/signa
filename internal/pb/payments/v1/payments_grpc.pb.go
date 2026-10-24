@@ -22,6 +22,7 @@ const (
 	PaymentsService_Authorize_FullMethodName  = "/payments.v1.PaymentsService/Authorize"
 	PaymentsService_Capture_FullMethodName    = "/payments.v1.PaymentsService/Capture"
 	PaymentsService_Refund_FullMethodName     = "/payments.v1.PaymentsService/Refund"
+	PaymentsService_Void_FullMethodName       = "/payments.v1.PaymentsService/Void"
 	PaymentsService_GetPayment_FullMethodName = "/payments.v1.PaymentsService/GetPayment"
 )
 
@@ -41,6 +42,10 @@ type PaymentsServiceClient interface {
 	Capture(ctx context.Context, in *CaptureRequest, opts ...grpc.CallOption) (*CaptureResponse, error)
 	// Refund moves amount from the pharmacy back to the patient.
 	Refund(ctx context.Context, in *RefundRequest, opts ...grpc.CallOption) (*RefundResponse, error)
+	// Void releases whatever is still on hold, now. It always succeeds on an
+	// existing payment, even when nothing is left to release, so a saga can
+	// call it as a compensation without knowing the exact state.
+	Void(ctx context.Context, in *VoidRequest, opts ...grpc.CallOption) (*VoidResponse, error)
 	// GetPayment reads one payment.
 	GetPayment(ctx context.Context, in *GetPaymentRequest, opts ...grpc.CallOption) (*GetPaymentResponse, error)
 }
@@ -83,6 +88,16 @@ func (c *paymentsServiceClient) Refund(ctx context.Context, in *RefundRequest, o
 	return out, nil
 }
 
+func (c *paymentsServiceClient) Void(ctx context.Context, in *VoidRequest, opts ...grpc.CallOption) (*VoidResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(VoidResponse)
+	err := c.cc.Invoke(ctx, PaymentsService_Void_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *paymentsServiceClient) GetPayment(ctx context.Context, in *GetPaymentRequest, opts ...grpc.CallOption) (*GetPaymentResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(GetPaymentResponse)
@@ -109,6 +124,10 @@ type PaymentsServiceServer interface {
 	Capture(context.Context, *CaptureRequest) (*CaptureResponse, error)
 	// Refund moves amount from the pharmacy back to the patient.
 	Refund(context.Context, *RefundRequest) (*RefundResponse, error)
+	// Void releases whatever is still on hold, now. It always succeeds on an
+	// existing payment, even when nothing is left to release, so a saga can
+	// call it as a compensation without knowing the exact state.
+	Void(context.Context, *VoidRequest) (*VoidResponse, error)
 	// GetPayment reads one payment.
 	GetPayment(context.Context, *GetPaymentRequest) (*GetPaymentResponse, error)
 	mustEmbedUnimplementedPaymentsServiceServer()
@@ -129,6 +148,9 @@ func (UnimplementedPaymentsServiceServer) Capture(context.Context, *CaptureReque
 }
 func (UnimplementedPaymentsServiceServer) Refund(context.Context, *RefundRequest) (*RefundResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Refund not implemented")
+}
+func (UnimplementedPaymentsServiceServer) Void(context.Context, *VoidRequest) (*VoidResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Void not implemented")
 }
 func (UnimplementedPaymentsServiceServer) GetPayment(context.Context, *GetPaymentRequest) (*GetPaymentResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetPayment not implemented")
@@ -208,6 +230,24 @@ func _PaymentsService_Refund_Handler(srv interface{}, ctx context.Context, dec f
 	return interceptor(ctx, in, info, handler)
 }
 
+func _PaymentsService_Void_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(VoidRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PaymentsServiceServer).Void(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: PaymentsService_Void_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PaymentsServiceServer).Void(ctx, req.(*VoidRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _PaymentsService_GetPayment_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(GetPaymentRequest)
 	if err := dec(in); err != nil {
@@ -244,6 +284,10 @@ var PaymentsService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Refund",
 			Handler:    _PaymentsService_Refund_Handler,
+		},
+		{
+			MethodName: "Void",
+			Handler:    _PaymentsService_Void_Handler,
 		},
 		{
 			MethodName: "GetPayment",

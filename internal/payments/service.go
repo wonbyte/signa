@@ -136,7 +136,7 @@ const captureSQL = `UPDATE payments
        updated_at  = now()
  WHERE id = $1
    AND status IN ('authorized', 'captured')
-   AND captured + $2 <= authorized
+   AND captured + released + $2 <= authorized
    AND now() <= expires_at`
 
 // refundSQL is the write for a refund. Its WHERE clause repeats the Go
@@ -149,6 +149,20 @@ const refundSQL = `UPDATE payments
  WHERE id = $1
    AND status IN ('captured', 'refunded')
    AND refunded + $2 <= captured`
+
+// voidSQL releases whatever is still on hold. The released amount is
+// computed in SQL from the locked row, so the Go value and the SQL value
+// cannot drift. The status becomes voided only when nothing was ever
+// captured; a captured payment keeps its status and just loses the rest of
+// its hold. The WHERE clause excludes expired and voided rows, which have
+// no hold left by construction; Void treats them as a no-op success.
+const voidSQL = `UPDATE payments
+   SET released   = authorized - captured,
+       status     = CASE WHEN captured = 0 THEN 'voided' ELSE status END,
+       updated_at = now()
+ WHERE id = $1
+   AND status IN ('authorized', 'captured', 'refunded')
+   AND authorized - captured - released > 0`
 
 // selectNowSQL reads the Postgres clock for the current transaction. now()
 // returns the transaction start time, so every now() in this transaction,
@@ -383,12 +397,82 @@ func (s *Service) Refund(ctx context.Context, idemKey string, id PaymentID, amou
 //
 // hash is the request hash that Claim compares with the stored one. A key
 // reused for a different request gives idempotency.ErrRequestMismatch.
+// Void releases whatever is still on hold, right now. It is the client-side
+// twin of the sweeper's expiry and exists for the checkout saga: when a
+// later step fails, the saga voids the hold instead of leaving money locked
+// until expires_at (S8 compensation).
+//
+// Void never rejects an existing payment. When nothing is left on hold (the
+// hold was captured in full, already voided, or expired) it changes nothing
+// and returns the current state with Status unchanged. That makes it safe
+// to call as a compensation without first asking what state the payment is
+// in: the saga spec relies on compensations being idempotent (design fact 6).
+func (s *Service) Void(ctx context.Context, idemKey string, id PaymentID) (Result, error) {
+	hash := requestHash("void", id[:], 0)
+
+	return s.runOperation(ctx, "void", idemKey, hash, func(tx pgx.Tx) (Result, error) {
+		p, err := lockPayment(ctx, tx, id)
+		if err != nil {
+			if errors.Is(err, ErrPaymentNotFound) {
+				return rejectedResult(id, nil, reasonNotFound), nil
+			}
+			return Result{}, fmt.Errorf("payments.Service.Void: lock: %w", err)
+		}
+
+		remaining := p.Authorized - p.Captured - p.Released
+		if remaining <= 0 {
+			// Nothing on hold. Success with no change, so a retry or a
+			// compensation of an already-settled payment is harmless.
+			return Result{
+				PaymentID:  id,
+				Status:     p.Status,
+				Authorized: p.Authorized,
+				Captured:   p.Captured,
+				Refunded:   p.Refunded,
+			}, nil
+		}
+
+		tag, err := tx.Exec(ctx, voidSQL, [16]byte(id))
+		if err != nil {
+			return Result{}, fmt.Errorf("payments.Service.Void: update: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			// The row is locked and remaining > 0, so only a status outside the
+			// WHERE list can get here, which the remaining check rules out.
+			// Refuse rather than guess.
+			return rejectedResult(id, p, reasonWrongStatus), nil
+		}
+
+		// The hold goes back to the patient. Same rows as the sweeper writes.
+		err = AppendEntries(ctx, tx, []Entry{
+			{PaymentID: id, TxnID: idemKey, Account: AccountHold, Amount: -remaining},
+			{PaymentID: id, TxnID: idemKey, Account: AccountPatient, Amount: remaining},
+		})
+		if err != nil {
+			return Result{}, fmt.Errorf("payments.Service.Void: ledger: %w", err)
+		}
+
+		status := p.Status
+		if p.Captured == 0 {
+			status = StatusVoided
+		}
+		return Result{
+			PaymentID:  id,
+			Status:     status,
+			Authorized: p.Authorized,
+			Captured:   p.Captured,
+			Refunded:   p.Refunded,
+		}, nil
+	})
+}
+
 // Topics of the events the payments service publishes. The subject is
 // payments.payment.<op>. Consumers subscribe to payments.payment.> for all.
 const (
 	TopicPaymentAuthorized = "payments.payment.authorized"
 	TopicPaymentCaptured   = "payments.payment.captured"
 	TopicPaymentRefunded   = "payments.payment.refunded"
+	TopicPaymentVoided     = "payments.payment.voided"
 	TopicPaymentExpired    = "payments.payment.expired"
 )
 
@@ -559,7 +643,10 @@ func captureReason(p *Payment, now time.Time, amount int64) string {
 	if now.After(p.ExpiresAt) {
 		return reasonHoldExpired
 	}
-	if p.Captured+amount > p.Authorized {
+	// Spend from what is still on hold, not from the original authorization.
+	// TLC found the difference in Payments.tla: authorize, void, capture
+	// passed a guard that ignored released and overspent the hold (S4).
+	if amount > p.Authorized-p.Captured-p.Released {
 		return reasonInsufficientAuthorization
 	}
 	return ""
@@ -602,6 +689,8 @@ func opPastTense(op string) string {
 		return "captured"
 	case "refund":
 		return "refunded"
+	case "void":
+		return "voided"
 	default:
 		return op
 	}

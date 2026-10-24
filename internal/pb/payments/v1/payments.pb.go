@@ -31,6 +31,7 @@ const (
 	PaymentStatus_PAYMENT_STATUS_CAPTURED    PaymentStatus = 2
 	PaymentStatus_PAYMENT_STATUS_REFUNDED    PaymentStatus = 3
 	PaymentStatus_PAYMENT_STATUS_EXPIRED     PaymentStatus = 4
+	PaymentStatus_PAYMENT_STATUS_VOIDED      PaymentStatus = 5
 )
 
 // Enum value maps for PaymentStatus.
@@ -41,6 +42,7 @@ var (
 		2: "PAYMENT_STATUS_CAPTURED",
 		3: "PAYMENT_STATUS_REFUNDED",
 		4: "PAYMENT_STATUS_EXPIRED",
+		5: "PAYMENT_STATUS_VOIDED",
 	}
 	PaymentStatus_value = map[string]int32{
 		"PAYMENT_STATUS_UNSPECIFIED": 0,
@@ -48,6 +50,7 @@ var (
 		"PAYMENT_STATUS_CAPTURED":    2,
 		"PAYMENT_STATUS_REFUNDED":    3,
 		"PAYMENT_STATUS_EXPIRED":     4,
+		"PAYMENT_STATUS_VOIDED":      5,
 	}
 )
 
@@ -261,6 +264,102 @@ func (x *RefundRequest) GetAmountMinor() int64 {
 	return 0
 }
 
+type VoidRequest struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	IdempotencyKey string                 `protobuf:"bytes,1,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
+	PaymentId      string                 `protobuf:"bytes,2,opt,name=payment_id,json=paymentId,proto3" json:"payment_id,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *VoidRequest) Reset() {
+	*x = VoidRequest{}
+	mi := &file_payments_v1_payments_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VoidRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VoidRequest) ProtoMessage() {}
+
+func (x *VoidRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_payments_v1_payments_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VoidRequest.ProtoReflect.Descriptor instead.
+func (*VoidRequest) Descriptor() ([]byte, []int) {
+	return file_payments_v1_payments_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *VoidRequest) GetIdempotencyKey() string {
+	if x != nil {
+		return x.IdempotencyKey
+	}
+	return ""
+}
+
+func (x *VoidRequest) GetPaymentId() string {
+	if x != nil {
+		return x.PaymentId
+	}
+	return ""
+}
+
+type VoidResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Outcome       *Outcome               `protobuf:"bytes,1,opt,name=outcome,proto3" json:"outcome,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *VoidResponse) Reset() {
+	*x = VoidResponse{}
+	mi := &file_payments_v1_payments_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VoidResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VoidResponse) ProtoMessage() {}
+
+func (x *VoidResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_payments_v1_payments_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VoidResponse.ProtoReflect.Descriptor instead.
+func (*VoidResponse) Descriptor() ([]byte, []int) {
+	return file_payments_v1_payments_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *VoidResponse) GetOutcome() *Outcome {
+	if x != nil {
+		return x.Outcome
+	}
+	return nil
+}
+
 type GetPaymentRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	PaymentId     string                 `protobuf:"bytes,1,opt,name=payment_id,json=paymentId,proto3" json:"payment_id,omitempty"`
@@ -270,7 +369,7 @@ type GetPaymentRequest struct {
 
 func (x *GetPaymentRequest) Reset() {
 	*x = GetPaymentRequest{}
-	mi := &file_payments_v1_payments_proto_msgTypes[3]
+	mi := &file_payments_v1_payments_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -282,7 +381,7 @@ func (x *GetPaymentRequest) String() string {
 func (*GetPaymentRequest) ProtoMessage() {}
 
 func (x *GetPaymentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_payments_v1_payments_proto_msgTypes[3]
+	mi := &file_payments_v1_payments_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -295,7 +394,7 @@ func (x *GetPaymentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetPaymentRequest.ProtoReflect.Descriptor instead.
 func (*GetPaymentRequest) Descriptor() ([]byte, []int) {
-	return file_payments_v1_payments_proto_rawDescGZIP(), []int{3}
+	return file_payments_v1_payments_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *GetPaymentRequest) GetPaymentId() string {
@@ -321,7 +420,7 @@ type Payment struct {
 
 func (x *Payment) Reset() {
 	*x = Payment{}
-	mi := &file_payments_v1_payments_proto_msgTypes[4]
+	mi := &file_payments_v1_payments_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -333,7 +432,7 @@ func (x *Payment) String() string {
 func (*Payment) ProtoMessage() {}
 
 func (x *Payment) ProtoReflect() protoreflect.Message {
-	mi := &file_payments_v1_payments_proto_msgTypes[4]
+	mi := &file_payments_v1_payments_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -346,7 +445,7 @@ func (x *Payment) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Payment.ProtoReflect.Descriptor instead.
 func (*Payment) Descriptor() ([]byte, []int) {
-	return file_payments_v1_payments_proto_rawDescGZIP(), []int{4}
+	return file_payments_v1_payments_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *Payment) GetId() string {
@@ -421,7 +520,7 @@ type Outcome struct {
 
 func (x *Outcome) Reset() {
 	*x = Outcome{}
-	mi := &file_payments_v1_payments_proto_msgTypes[5]
+	mi := &file_payments_v1_payments_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -433,7 +532,7 @@ func (x *Outcome) String() string {
 func (*Outcome) ProtoMessage() {}
 
 func (x *Outcome) ProtoReflect() protoreflect.Message {
-	mi := &file_payments_v1_payments_proto_msgTypes[5]
+	mi := &file_payments_v1_payments_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -446,7 +545,7 @@ func (x *Outcome) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Outcome.ProtoReflect.Descriptor instead.
 func (*Outcome) Descriptor() ([]byte, []int) {
-	return file_payments_v1_payments_proto_rawDescGZIP(), []int{5}
+	return file_payments_v1_payments_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *Outcome) GetPayment() *Payment {
@@ -479,7 +578,7 @@ type AuthorizeResponse struct {
 
 func (x *AuthorizeResponse) Reset() {
 	*x = AuthorizeResponse{}
-	mi := &file_payments_v1_payments_proto_msgTypes[6]
+	mi := &file_payments_v1_payments_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -491,7 +590,7 @@ func (x *AuthorizeResponse) String() string {
 func (*AuthorizeResponse) ProtoMessage() {}
 
 func (x *AuthorizeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_payments_v1_payments_proto_msgTypes[6]
+	mi := &file_payments_v1_payments_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -504,7 +603,7 @@ func (x *AuthorizeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AuthorizeResponse.ProtoReflect.Descriptor instead.
 func (*AuthorizeResponse) Descriptor() ([]byte, []int) {
-	return file_payments_v1_payments_proto_rawDescGZIP(), []int{6}
+	return file_payments_v1_payments_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *AuthorizeResponse) GetOutcome() *Outcome {
@@ -523,7 +622,7 @@ type CaptureResponse struct {
 
 func (x *CaptureResponse) Reset() {
 	*x = CaptureResponse{}
-	mi := &file_payments_v1_payments_proto_msgTypes[7]
+	mi := &file_payments_v1_payments_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -535,7 +634,7 @@ func (x *CaptureResponse) String() string {
 func (*CaptureResponse) ProtoMessage() {}
 
 func (x *CaptureResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_payments_v1_payments_proto_msgTypes[7]
+	mi := &file_payments_v1_payments_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -548,7 +647,7 @@ func (x *CaptureResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CaptureResponse.ProtoReflect.Descriptor instead.
 func (*CaptureResponse) Descriptor() ([]byte, []int) {
-	return file_payments_v1_payments_proto_rawDescGZIP(), []int{7}
+	return file_payments_v1_payments_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *CaptureResponse) GetOutcome() *Outcome {
@@ -567,7 +666,7 @@ type RefundResponse struct {
 
 func (x *RefundResponse) Reset() {
 	*x = RefundResponse{}
-	mi := &file_payments_v1_payments_proto_msgTypes[8]
+	mi := &file_payments_v1_payments_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -579,7 +678,7 @@ func (x *RefundResponse) String() string {
 func (*RefundResponse) ProtoMessage() {}
 
 func (x *RefundResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_payments_v1_payments_proto_msgTypes[8]
+	mi := &file_payments_v1_payments_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -592,7 +691,7 @@ func (x *RefundResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RefundResponse.ProtoReflect.Descriptor instead.
 func (*RefundResponse) Descriptor() ([]byte, []int) {
-	return file_payments_v1_payments_proto_rawDescGZIP(), []int{8}
+	return file_payments_v1_payments_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *RefundResponse) GetOutcome() *Outcome {
@@ -611,7 +710,7 @@ type GetPaymentResponse struct {
 
 func (x *GetPaymentResponse) Reset() {
 	*x = GetPaymentResponse{}
-	mi := &file_payments_v1_payments_proto_msgTypes[9]
+	mi := &file_payments_v1_payments_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -623,7 +722,7 @@ func (x *GetPaymentResponse) String() string {
 func (*GetPaymentResponse) ProtoMessage() {}
 
 func (x *GetPaymentResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_payments_v1_payments_proto_msgTypes[9]
+	mi := &file_payments_v1_payments_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -636,7 +735,7 @@ func (x *GetPaymentResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetPaymentResponse.ProtoReflect.Descriptor instead.
 func (*GetPaymentResponse) Descriptor() ([]byte, []int) {
-	return file_payments_v1_payments_proto_rawDescGZIP(), []int{9}
+	return file_payments_v1_payments_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *GetPaymentResponse) GetPayment() *Payment {
@@ -665,7 +764,13 @@ const file_payments_v1_payments_proto_rawDesc = "" +
 	"\x0fidempotency_key\x18\x01 \x01(\tR\x0eidempotencyKey\x12\x1d\n" +
 	"\n" +
 	"payment_id\x18\x02 \x01(\tR\tpaymentId\x12!\n" +
-	"\famount_minor\x18\x03 \x01(\x03R\vamountMinor\"2\n" +
+	"\famount_minor\x18\x03 \x01(\x03R\vamountMinor\"U\n" +
+	"\vVoidRequest\x12'\n" +
+	"\x0fidempotency_key\x18\x01 \x01(\tR\x0eidempotencyKey\x12\x1d\n" +
+	"\n" +
+	"payment_id\x18\x02 \x01(\tR\tpaymentId\">\n" +
+	"\fVoidResponse\x12.\n" +
+	"\aoutcome\x18\x01 \x01(\v2\x14.payments.v1.OutcomeR\aoutcome\"2\n" +
 	"\x11GetPaymentRequest\x12\x1d\n" +
 	"\n" +
 	"payment_id\x18\x01 \x01(\tR\tpaymentId\"\xe5\x02\n" +
@@ -691,17 +796,19 @@ const file_payments_v1_payments_proto_rawDesc = "" +
 	"\x0eRefundResponse\x12.\n" +
 	"\aoutcome\x18\x01 \x01(\v2\x14.payments.v1.OutcomeR\aoutcome\"D\n" +
 	"\x12GetPaymentResponse\x12.\n" +
-	"\apayment\x18\x01 \x01(\v2\x14.payments.v1.PaymentR\apayment*\xa4\x01\n" +
+	"\apayment\x18\x01 \x01(\v2\x14.payments.v1.PaymentR\apayment*\xbf\x01\n" +
 	"\rPaymentStatus\x12\x1e\n" +
 	"\x1aPAYMENT_STATUS_UNSPECIFIED\x10\x00\x12\x1d\n" +
 	"\x19PAYMENT_STATUS_AUTHORIZED\x10\x01\x12\x1b\n" +
 	"\x17PAYMENT_STATUS_CAPTURED\x10\x02\x12\x1b\n" +
 	"\x17PAYMENT_STATUS_REFUNDED\x10\x03\x12\x1a\n" +
-	"\x16PAYMENT_STATUS_EXPIRED\x10\x042\xb5\x02\n" +
+	"\x16PAYMENT_STATUS_EXPIRED\x10\x04\x12\x19\n" +
+	"\x15PAYMENT_STATUS_VOIDED\x10\x052\xf2\x02\n" +
 	"\x0fPaymentsService\x12J\n" +
 	"\tAuthorize\x12\x1d.payments.v1.AuthorizeRequest\x1a\x1e.payments.v1.AuthorizeResponse\x12D\n" +
 	"\aCapture\x12\x1b.payments.v1.CaptureRequest\x1a\x1c.payments.v1.CaptureResponse\x12A\n" +
-	"\x06Refund\x12\x1a.payments.v1.RefundRequest\x1a\x1b.payments.v1.RefundResponse\x12M\n" +
+	"\x06Refund\x12\x1a.payments.v1.RefundRequest\x1a\x1b.payments.v1.RefundResponse\x12;\n" +
+	"\x04Void\x12\x18.payments.v1.VoidRequest\x1a\x19.payments.v1.VoidResponse\x12M\n" +
 	"\n" +
 	"GetPayment\x12\x1e.payments.v1.GetPaymentRequest\x1a\x1f.payments.v1.GetPaymentResponseB\xaa\x01\n" +
 	"\x0fcom.payments.v1B\rPaymentsProtoP\x01Z;github.com/wonbyte/signa/internal/pb/payments/v1;paymentsv1\xa2\x02\x03PXX\xaa\x02\vPayments.V1\xca\x02\vPayments\\V1\xe2\x02\x17Payments\\V1\\GPBMetadata\xea\x02\fPayments::V1b\x06proto3"
@@ -719,43 +826,48 @@ func file_payments_v1_payments_proto_rawDescGZIP() []byte {
 }
 
 var file_payments_v1_payments_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_payments_v1_payments_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
+var file_payments_v1_payments_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
 var file_payments_v1_payments_proto_goTypes = []any{
 	(PaymentStatus)(0),            // 0: payments.v1.PaymentStatus
 	(*AuthorizeRequest)(nil),      // 1: payments.v1.AuthorizeRequest
 	(*CaptureRequest)(nil),        // 2: payments.v1.CaptureRequest
 	(*RefundRequest)(nil),         // 3: payments.v1.RefundRequest
-	(*GetPaymentRequest)(nil),     // 4: payments.v1.GetPaymentRequest
-	(*Payment)(nil),               // 5: payments.v1.Payment
-	(*Outcome)(nil),               // 6: payments.v1.Outcome
-	(*AuthorizeResponse)(nil),     // 7: payments.v1.AuthorizeResponse
-	(*CaptureResponse)(nil),       // 8: payments.v1.CaptureResponse
-	(*RefundResponse)(nil),        // 9: payments.v1.RefundResponse
-	(*GetPaymentResponse)(nil),    // 10: payments.v1.GetPaymentResponse
-	(*timestamppb.Timestamp)(nil), // 11: google.protobuf.Timestamp
+	(*VoidRequest)(nil),           // 4: payments.v1.VoidRequest
+	(*VoidResponse)(nil),          // 5: payments.v1.VoidResponse
+	(*GetPaymentRequest)(nil),     // 6: payments.v1.GetPaymentRequest
+	(*Payment)(nil),               // 7: payments.v1.Payment
+	(*Outcome)(nil),               // 8: payments.v1.Outcome
+	(*AuthorizeResponse)(nil),     // 9: payments.v1.AuthorizeResponse
+	(*CaptureResponse)(nil),       // 10: payments.v1.CaptureResponse
+	(*RefundResponse)(nil),        // 11: payments.v1.RefundResponse
+	(*GetPaymentResponse)(nil),    // 12: payments.v1.GetPaymentResponse
+	(*timestamppb.Timestamp)(nil), // 13: google.protobuf.Timestamp
 }
 var file_payments_v1_payments_proto_depIdxs = []int32{
-	0,  // 0: payments.v1.Payment.status:type_name -> payments.v1.PaymentStatus
-	11, // 1: payments.v1.Payment.expires_at:type_name -> google.protobuf.Timestamp
-	11, // 2: payments.v1.Payment.captured_at:type_name -> google.protobuf.Timestamp
-	5,  // 3: payments.v1.Outcome.payment:type_name -> payments.v1.Payment
-	6,  // 4: payments.v1.AuthorizeResponse.outcome:type_name -> payments.v1.Outcome
-	6,  // 5: payments.v1.CaptureResponse.outcome:type_name -> payments.v1.Outcome
-	6,  // 6: payments.v1.RefundResponse.outcome:type_name -> payments.v1.Outcome
-	5,  // 7: payments.v1.GetPaymentResponse.payment:type_name -> payments.v1.Payment
-	1,  // 8: payments.v1.PaymentsService.Authorize:input_type -> payments.v1.AuthorizeRequest
-	2,  // 9: payments.v1.PaymentsService.Capture:input_type -> payments.v1.CaptureRequest
-	3,  // 10: payments.v1.PaymentsService.Refund:input_type -> payments.v1.RefundRequest
-	4,  // 11: payments.v1.PaymentsService.GetPayment:input_type -> payments.v1.GetPaymentRequest
-	7,  // 12: payments.v1.PaymentsService.Authorize:output_type -> payments.v1.AuthorizeResponse
-	8,  // 13: payments.v1.PaymentsService.Capture:output_type -> payments.v1.CaptureResponse
-	9,  // 14: payments.v1.PaymentsService.Refund:output_type -> payments.v1.RefundResponse
-	10, // 15: payments.v1.PaymentsService.GetPayment:output_type -> payments.v1.GetPaymentResponse
-	12, // [12:16] is the sub-list for method output_type
-	8,  // [8:12] is the sub-list for method input_type
-	8,  // [8:8] is the sub-list for extension type_name
-	8,  // [8:8] is the sub-list for extension extendee
-	0,  // [0:8] is the sub-list for field type_name
+	8,  // 0: payments.v1.VoidResponse.outcome:type_name -> payments.v1.Outcome
+	0,  // 1: payments.v1.Payment.status:type_name -> payments.v1.PaymentStatus
+	13, // 2: payments.v1.Payment.expires_at:type_name -> google.protobuf.Timestamp
+	13, // 3: payments.v1.Payment.captured_at:type_name -> google.protobuf.Timestamp
+	7,  // 4: payments.v1.Outcome.payment:type_name -> payments.v1.Payment
+	8,  // 5: payments.v1.AuthorizeResponse.outcome:type_name -> payments.v1.Outcome
+	8,  // 6: payments.v1.CaptureResponse.outcome:type_name -> payments.v1.Outcome
+	8,  // 7: payments.v1.RefundResponse.outcome:type_name -> payments.v1.Outcome
+	7,  // 8: payments.v1.GetPaymentResponse.payment:type_name -> payments.v1.Payment
+	1,  // 9: payments.v1.PaymentsService.Authorize:input_type -> payments.v1.AuthorizeRequest
+	2,  // 10: payments.v1.PaymentsService.Capture:input_type -> payments.v1.CaptureRequest
+	3,  // 11: payments.v1.PaymentsService.Refund:input_type -> payments.v1.RefundRequest
+	4,  // 12: payments.v1.PaymentsService.Void:input_type -> payments.v1.VoidRequest
+	6,  // 13: payments.v1.PaymentsService.GetPayment:input_type -> payments.v1.GetPaymentRequest
+	9,  // 14: payments.v1.PaymentsService.Authorize:output_type -> payments.v1.AuthorizeResponse
+	10, // 15: payments.v1.PaymentsService.Capture:output_type -> payments.v1.CaptureResponse
+	11, // 16: payments.v1.PaymentsService.Refund:output_type -> payments.v1.RefundResponse
+	5,  // 17: payments.v1.PaymentsService.Void:output_type -> payments.v1.VoidResponse
+	12, // 18: payments.v1.PaymentsService.GetPayment:output_type -> payments.v1.GetPaymentResponse
+	14, // [14:19] is the sub-list for method output_type
+	9,  // [9:14] is the sub-list for method input_type
+	9,  // [9:9] is the sub-list for extension type_name
+	9,  // [9:9] is the sub-list for extension extendee
+	0,  // [0:9] is the sub-list for field type_name
 }
 
 func init() { file_payments_v1_payments_proto_init() }
@@ -769,7 +881,7 @@ func file_payments_v1_payments_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_payments_v1_payments_proto_rawDesc), len(file_payments_v1_payments_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   10,
+			NumMessages:   12,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

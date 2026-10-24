@@ -130,6 +130,30 @@ func (s *Server) Refund(ctx context.Context, req *paymentsv1.RefundRequest) (*pa
 	return &paymentsv1.RefundResponse{Outcome: out}, nil
 }
 
+// Void releases whatever is still on hold. It needs a key and a payment id
+// but no amount: the service releases the full remainder. It is the saga's
+// compensation for Authorize, so it must be safe to call in any state.
+func (s *Server) Void(ctx context.Context, req *paymentsv1.VoidRequest) (*paymentsv1.VoidResponse, error) {
+	if req.GetIdempotencyKey() == "" {
+		return nil, status.Error(codes.InvalidArgument, "idempotency_key is required")
+	}
+	id, err := parsePaymentIDField(req.GetPaymentId())
+	if err != nil {
+		return nil, err
+	}
+
+	res, err := s.svc.Void(ctx, req.GetIdempotencyKey(), id)
+	if err != nil {
+		return nil, serviceError(ctx, "void", err)
+	}
+
+	out, err := s.outcome(ctx, "void", res)
+	if err != nil {
+		return nil, err
+	}
+	return &paymentsv1.VoidResponse{Outcome: out}, nil
+}
+
 // GetPayment reads one payment by id. An unknown id is codes.NotFound. This is
 // a plain read with no idempotency key and no transaction.
 func (s *Server) GetPayment(ctx context.Context, req *paymentsv1.GetPaymentRequest) (*paymentsv1.GetPaymentResponse, error) {
@@ -322,6 +346,8 @@ func statusToProto(s Status) paymentsv1.PaymentStatus {
 		return paymentsv1.PaymentStatus_PAYMENT_STATUS_REFUNDED
 	case StatusExpired:
 		return paymentsv1.PaymentStatus_PAYMENT_STATUS_EXPIRED
+	case StatusVoided:
+		return paymentsv1.PaymentStatus_PAYMENT_STATUS_VOIDED
 	default:
 		return paymentsv1.PaymentStatus_PAYMENT_STATUS_UNSPECIFIED
 	}

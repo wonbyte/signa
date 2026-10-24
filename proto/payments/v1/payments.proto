@@ -16,6 +16,10 @@ service PaymentsService {
   rpc Capture(CaptureRequest) returns (CaptureResponse);
   // Refund moves amount from the pharmacy back to the patient.
   rpc Refund(RefundRequest) returns (RefundResponse);
+  // Void releases whatever is still on hold, now. It always succeeds on an
+  // existing payment, even when nothing is left to release, so a saga can
+  // call it as a compensation without knowing the exact state.
+  rpc Void(VoidRequest) returns (VoidResponse);
   // GetPayment reads one payment.
   rpc GetPayment(GetPaymentRequest) returns (GetPaymentResponse);
 }
@@ -27,6 +31,7 @@ enum PaymentStatus {
   PAYMENT_STATUS_CAPTURED = 2;
   PAYMENT_STATUS_REFUNDED = 3;
   PAYMENT_STATUS_EXPIRED = 4;
+  PAYMENT_STATUS_VOIDED = 5;
 }
 
 message AuthorizeRequest {
@@ -48,6 +53,15 @@ message RefundRequest {
   string idempotency_key = 1;
   string payment_id = 2;
   int64 amount_minor = 3;
+}
+
+message VoidRequest {
+  string idempotency_key = 1;
+  string payment_id = 2;
+}
+
+message VoidResponse {
+  Outcome outcome = 1;
 }
 
 message GetPaymentRequest {
