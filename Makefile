@@ -58,6 +58,7 @@ spec/clean:
 PAYMENTS_DB_DSN ?= postgres://postgres@localhost:5432/signa_payments?sslmode=disable
 CLAIMS_DB_DSN ?= postgres://postgres@localhost:5432/signa_claims?sslmode=disable
 CHECKOUT_DB_DSN ?= postgres://postgres@localhost:5432/signa_checkout?sslmode=disable
+REMITTANCE_DB_DSN ?= postgres://postgres@localhost:5432/signa_remittance?sslmode=disable
 service ?= payments
 
 ## db/migrations/new name=$1 service=$2: create a new migration pair
