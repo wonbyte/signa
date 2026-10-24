@@ -78,8 +78,12 @@ The proofs depend on these. Break one and the proof no longer applies.
    change. Never after. (S5)
 4. The consumer writes the inbox row in the same transaction as the
    effect. (S6b)
-5. Compensate writes a fence at the service even when the step never
-   ran. A late step request that finds the fence does nothing. (S8)
+5. Compensate fences a step whose outcome is unknown. In code the fence
+   is the idempotency key: the orchestrator re-sends the step with its
+   deterministic key (`<checkout id>:<step>`) to pin the outcome, then
+   undoes it. S1 at the service makes exactly one of the late original
+   request and the pin do the work, so a late arrival can never run after
+   the undo. (S8, `internal/checkout/saga.go`)
 6. Every step and every compensate is idempotent under the saga id. (S7, S8)
 7. `expires_at` checks use `now()` from Postgres with the row locked. (S9b)
 8. Money is integer minor units. (S3, S10)
@@ -87,6 +91,10 @@ The proofs depend on these. Break one and the proof no longer applies.
    `SKIP LOCKED`, so events of one payment can arrive out of order. Every
    event carries the full state after the change, and consumers dedupe by
    `(event_id, consumer)` in the inbox. (S6, S6b)
+10. A permanent gRPC error from a downstream call (InvalidArgument,
+   FailedPrecondition, Unimplemented, ...) is a failed step, not an
+   unknown outcome. Only transient codes are retried with the same key.
+   Otherwise one bad request would retry forever and break S7.
 
 ## Fairness assumptions
 
