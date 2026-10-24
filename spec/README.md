@@ -43,8 +43,12 @@ three.
 | S6b | A duplicate delivery never applies the effect twice. | invariant | Outbox | `internal/outbox/inbox_test.go` | `PRIMARY KEY (event_id, consumer)` on inbox table |
 | S7 | A running saga ends in Done or Compensated. | liveness | Saga | `internal/checkout/saga_test.go` | none; needs the orchestrator loop to run |
 | S8 | Compensated means every step is undone at its service. Done means every step is done. | invariant | Saga | `internal/checkout/saga_test.go` | step status enum; `CHECK` on saga terminal state |
-| S9 | A pending hold past `expires_at` is eventually expired. | liveness | Expiry | `internal/payments/sweeper_test.go` | none; needs the sweeper to run |
-| S9b | A captured hold was captured before `expires_at`. | invariant | Expiry | `internal/payments/payment_test.go` | `CHECK (captured_at IS NULL OR captured_at <= expires_at)` |
+| S9 | A pending hold past `expires_at` is eventually expired. | liveness | Payments | `internal/payments/sweeper_test.go` | none; needs the sweeper to run |
+| S9b | A captured hold was captured before `expires_at`. | invariant | Payments | `internal/payments/payment_test.go` | `CHECK (captured_at IS NULL OR captured_at <= expires_at)` |
+| C1 | A paid claim splits the cost exactly: `patient_pay + plan_paid = cost`, `patient_pay <= copay`. | invariant | Claims | `internal/claims/service_test.go` | `claims_split_chk` |
+| C2 | A member who is not covered is never paid. | invariant | Claims | `internal/claims/service_test.go` | none; eligibility checked in the bill transaction |
+| C3 | Reversed means it was paid; a reversed or rejected claim owes nothing. | invariant | Claims | `internal/claims/service_test.go` | `claims_unpaid_zero_chk`, `claims_reversed_chk` |
+| C4 | One paid claim per fill. A duplicate B1 is rejected. | action invariant | Claims | `internal/claims/service_test.go` | partial `UNIQUE (member_id, ndc, service_date) WHERE status = 'paid'` |
 | S10 | `0 <= settled <= billed` for every claim. | invariant | Remittance | `internal/remittance/remit_test.go` | `CHECK` via deferred constraint trigger |
 | S10b | A reversed claim ends with settled = 0. | liveness | Remittance | `internal/remittance/adjust_test.go` | none; needs the adjust job to run |
 
@@ -84,13 +88,6 @@ The proofs depend on these. Break one and the proof no longer applies.
    event carries the full state after the change, and consumers dedupe by
    `(event_id, consumer)` in the inbox. (S6, S6b)
 
-## Known gaps between spec and code
-
-- `Payments.tla` does not model expiry. The code has a `released` amount
-  that only the sweeper writes (hold -> patient when a hold expires). So
-  the code's S3b has a `released` term the spec does not. Expiry is proved
-  on its own in `Expiry.tla`. Folding the two into one spec is a later task.
-
 ## Fairness assumptions
 
 Liveness rules (S6, S7, S9, S10b) assume background loops keep running:
@@ -107,7 +104,8 @@ Each spec was broken on purpose once to confirm TLC catches it:
 | Payments | replay of stored reply | S1 violated |
 | Outbox | send only from outbox | S5 violated |
 | Saga | fence on compensate | NoLateExec violated |
-| Expiry | time check in capture | S9b violated |
+| Claims | (none yet) | -- |
+| Payments | expiry guard in capture | S9b violated |
 | Remittance | bound check in remit | S10 violated |
 
 ## Build loop

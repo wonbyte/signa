@@ -21,7 +21,7 @@ confirm:
 TLA_JAR = $(CURDIR)/bin/tla2tools.jar
 TLA_URL = https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar
 TLC = java -XX:+UseParallelGC -cp $(TLA_JAR) tlc2.TLC -workers auto -deadlock
-SPECS = Payments Outbox Saga Expiry Remittance
+SPECS = Payments Outbox Saga Claims Remittance
 
 $(TLA_JAR):
 	@mkdir -p bin
@@ -56,6 +56,7 @@ spec/clean:
 # Local Postgres for tests. Override on the command line or in the environment.
 # Example: make db/migrations/up service=payments
 PAYMENTS_DB_DSN ?= postgres://postgres@localhost:5432/signa_payments?sslmode=disable
+CLAIMS_DB_DSN ?= postgres://postgres@localhost:5432/signa_claims?sslmode=disable
 service ?= payments
 
 ## db/migrations/new name=$1 service=$2: create a new migration pair

@@ -8,6 +8,12 @@
 (*   S3  Money balance   -- every transaction nets to zero                 *)
 (*   S3b Ledger is truth -- the amounts we report equal the ledger sums    *)
 (*   S4  Payment order   -- captured <= authorized, refunded <= captured   *)
+(*   S9  Expiry          -- an authorized hold past its time is expired    *)
+(*   S9b No late capture -- captured_at <= expires_at, never both          *)
+(*                                                                         *)
+(* Time: now is the Postgres clock. Every time check (Capture, Expire)     *)
+(* reads it inside the transaction with the row locked (design fact 7),    *)
+(* so clock skew between pods does not exist in this model.                *)
 (*                                                                         *)
 (* Failure model:                                                          *)
 (*   - A request can be lost (Lose), re-sent (Resend), or delivered many   *)
@@ -26,9 +32,11 @@
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
-CONSTANTS Keys,   \* idempotency keys the client may use
-          MaxAmt, \* largest amount in minor units; keep small for TLC
-          NONE    \* model value: "no request" / "no reply yet"
+CONSTANTS Keys,     \* idempotency keys the client may use
+          MaxAmt,   \* largest amount in minor units; keep small for TLC
+          TTL,      \* how long a hold lives after authorize
+          MaxTime,  \* clock bound so the model is finite
+          NONE      \* model value: "no request" / "no reply yet"
 Ops == {"authorize", "capture", "refund"}
 Results == {"ok", "rejected"}
 Accounts == {"patient", "hold", "pharmacy"}
@@ -41,19 +49,31 @@ VARIABLES
   authorized, \* Int  amount authorized on the single payment in this model
   captured,   \* Int
   refunded,   \* Int
-  ledger      \* Seq of [txn: Keys, acct: Accounts, amt: Int]
+  released,   \* Int  hold money given back to the patient on expiry (S9)
+  expired,    \* BOOLEAN  the sweeper has expired the hold
+  now,        \* Nat  the Postgres clock
+  expiresAt,  \* Nat  deadline set by authorize; 0 before authorize
+  capturedAt, \* Nat  time of the first capture; 0 before any capture
+  ledger      \* Seq of [txn: Keys \cup {"expire"}, acct: Accounts, amt: Int]
 
-vars == <<req, inflight, resp, seen, authorized, captured, refunded, ledger>>
+vars == <<req, inflight, resp, seen, authorized, captured, refunded,
+          released, expired, now, expiresAt, capturedAt, ledger>>
+
+\* Every variable except the one an action changes. Spelled out once so the
+\* UNCHANGED lists below stay short and correct.
+money == <<authorized, captured, refunded, released, expired, now, expiresAt, capturedAt, ledger>>
 
 Request == [op: Ops, amt: 1..MaxAmt]
-Row == [txn: Keys, acct: Accounts, amt: Int]
+Row == [txn: Keys \cup {"expire"}, acct: Accounts, amt: Int]
 
 TypeOK ==
   /\ req \in [Keys -> Request \cup {NONE}]
   /\ inflight \subseteq Keys
   /\ resp \in [Keys -> Results \cup {NONE}]
   /\ seen \in [Keys -> SUBSET Results]
-  /\ authorized \in Nat /\ captured \in Nat /\ refunded \in Nat
+  /\ authorized \in Nat /\ captured \in Nat /\ refunded \in Nat /\ released \in Nat
+  /\ expired \in BOOLEAN
+  /\ now \in 0..MaxTime /\ expiresAt \in Nat /\ capturedAt \in Nat
   /\ \A i \in 1..Len(ledger) : ledger[i] \in Row
 
 Init ==
@@ -61,7 +81,9 @@ Init ==
   /\ inflight = {}
   /\ resp = [k \in Keys |-> NONE]
   /\ seen = [k \in Keys |-> {}]
-  /\ authorized = 0 /\ captured = 0 /\ refunded = 0
+  /\ authorized = 0 /\ captured = 0 /\ refunded = 0 /\ released = 0
+  /\ expired = FALSE
+  /\ now = 0 /\ expiresAt = 0 /\ capturedAt = 0
   /\ ledger = <<>>
 
 -----------------------------------------------------------------------------
@@ -79,7 +101,8 @@ Bal(a) == SumSeq(SelectSeq(ledger, LAMBDA r : r.acct = a))
 \* Business guard. This is the S4 check done inside the DB transaction.
 Allowed(op, amt) ==
   CASE op = "authorize" -> authorized = 0
-    [] op = "capture"   -> authorized > 0 /\ captured + amt <= authorized
+    [] op = "capture"   -> authorized > 0 /\ ~expired /\ now <= expiresAt
+                           /\ captured + amt <= authorized
     [] op = "refund"    -> refunded + amt <= captured
 
 \* Double-entry rows for one operation. Each pair sums to zero.
@@ -99,20 +122,20 @@ Send(k, op, amt) ==
   /\ req[k] = NONE
   /\ req' = [req EXCEPT ![k] = [op |-> op, amt |-> amt]]
   /\ inflight' = inflight \cup {k}
-  /\ UNCHANGED <<resp, seen, authorized, captured, refunded, ledger>>
+  /\ UNCHANGED <<resp, seen, money>>
 
 \* Client retry: same key, same body.
 Resend(k) ==
   /\ req[k] # NONE
   /\ k \notin inflight
   /\ inflight' = inflight \cup {k}
-  /\ UNCHANGED <<req, resp, seen, authorized, captured, refunded, ledger>>
+  /\ UNCHANGED <<req, resp, seen, money>>
 
 \* Network drops the request (or server crashed and rolled back).
 Lose(k) ==
   /\ k \in inflight
   /\ inflight' = inflight \ {k}
-  /\ UNCHANGED <<req, resp, seen, authorized, captured, refunded, ledger>>
+  /\ UNCHANGED <<req, resp, seen, money>>
 
 -----------------------------------------------------------------------------
 (* Server *)
@@ -125,27 +148,55 @@ Deliver(k) ==
      IF resp[k] # NONE THEN
        \* Replay: return the stored reply, touch nothing else.
        /\ seen' = [seen EXCEPT ![k] = @ \cup {resp[k]}]
-       /\ UNCHANGED <<req, inflight, resp, authorized, captured, refunded, ledger>>
+       /\ UNCHANGED <<req, inflight, resp, money>>
      ELSE IF Allowed(r.op, r.amt) THEN
        \* One DB transaction: ledger rows + amounts + idempotency row.
        /\ ledger' = ledger \o Rows(k, r.op, r.amt)
        /\ authorized' = IF r.op = "authorize" THEN authorized + r.amt ELSE authorized
        /\ captured'   = IF r.op = "capture"   THEN captured + r.amt   ELSE captured
        /\ refunded'   = IF r.op = "refund"    THEN refunded + r.amt   ELSE refunded
+       \* authorize sets the deadline from the DB clock; the first capture
+       \* stamps captured_at from the same clock.
+       /\ expiresAt'  = IF r.op = "authorize" THEN now + TTL ELSE expiresAt
+       /\ capturedAt' = IF r.op = "capture" /\ capturedAt = 0 THEN now ELSE capturedAt
        /\ resp' = [resp EXCEPT ![k] = "ok"]
        /\ seen' = [seen EXCEPT ![k] = @ \cup {"ok"}]
-       /\ UNCHANGED <<req, inflight>>
+       /\ UNCHANGED <<req, inflight, released, expired, now>>
      ELSE
        \* Rejected. Still stored so a retry gets the same answer.
        /\ resp' = [resp EXCEPT ![k] = "rejected"]
        /\ seen' = [seen EXCEPT ![k] = @ \cup {"rejected"}]
-       /\ UNCHANGED <<req, inflight, authorized, captured, refunded, ledger>>
+       /\ UNCHANGED <<req, inflight, money>>
+
+-----------------------------------------------------------------------------
+(* Clock and sweeper *)
+
+Tick ==
+  /\ now < MaxTime
+  /\ now' = now + 1
+  /\ UNCHANGED <<req, inflight, resp, seen, authorized, captured, refunded,
+                 released, expired, expiresAt, capturedAt, ledger>>
+
+\* The sweeper expires a hold with nothing captured once the DB clock is
+\* past the deadline. It releases the whole hold back to the patient in
+\* one transaction, under the same row lock a capture would take, so
+\* Capture and Expire can never both win (S9b).
+Expire ==
+  /\ authorized > 0 /\ captured = 0 /\ ~expired
+  /\ now > expiresAt
+  /\ expired' = TRUE
+  /\ released' = authorized
+  /\ ledger' = ledger \o << [txn |-> "expire", acct |-> "hold",    amt |-> -authorized],
+                            [txn |-> "expire", acct |-> "patient", amt |->  authorized] >>
+  /\ UNCHANGED <<req, inflight, resp, seen, authorized, captured, refunded, now, expiresAt, capturedAt>>
 
 Next ==
   \/ \E k \in Keys, op \in Ops, amt \in 1..MaxAmt : Send(k, op, amt)
   \/ \E k \in Keys : Resend(k) \/ Lose(k) \/ Deliver(k)
+  \/ Tick \/ Expire
 
-Spec == Init /\ [][Next]_vars
+\* Fairness (assumed, not proven): the sweeper keeps running.
+Spec == Init /\ [][Next]_vars /\ WF_vars(Expire)
 
 -----------------------------------------------------------------------------
 (* Rules *)
@@ -158,16 +209,31 @@ S2_AppendOnly ==
   [][ /\ Len(ledger') >= Len(ledger)
       /\ \A i \in 1..Len(ledger) : ledger'[i] = ledger[i] ]_ledger
 
-\* S3: each transaction nets to zero.
-S3_Balanced == \A k \in Keys : TxnSum(k) = 0
+\* S3: each transaction nets to zero, including the sweeper's.
+S3_Balanced == \A k \in Keys \cup {"expire"} : TxnSum(k) = 0
 
-\* S3b: the reported amounts are exactly what the ledger says.
+\* S3b: the reported amounts are exactly what the ledger says. This is the
+\* projection the Go code keeps in the payments row.
 S3b_LedgerIsTruth ==
-  /\ Bal("hold")     = authorized - captured
+  /\ Bal("hold")     = authorized - captured - released
   /\ Bal("pharmacy") = captured - refunded
-  /\ Bal("patient")  = refunded - authorized
+  /\ Bal("patient")  = refunded + released - authorized
 
-\* S4: money flows in order.
-S4_Order == captured <= authorized /\ refunded <= captured
+\* S4: money flows in order, and the hold is never over-spent.
+S4_Order ==
+  /\ captured <= authorized
+  /\ refunded <= captured
+  /\ captured + released <= authorized
+
+\* S9: an authorized hold past its deadline is eventually expired, unless a
+\* capture lands first (then there is nothing to expire).
+S9_Expires ==
+  (authorized > 0 /\ captured = 0 /\ now > expiresAt) ~> (expired \/ captured > 0)
+
+\* S9b: a capture never lands after the deadline, and an expired hold has
+\* nothing captured. Never both.
+S9b_NoLateCapture ==
+  /\ captured > 0 => capturedAt <= expiresAt
+  /\ expired => captured = 0
 
 =============================================================================

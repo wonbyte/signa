@@ -1,0 +1,101 @@
+syntax = "proto3";
+
+package claims.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// ClaimsService adjudicates pharmacy claims against a plan.
+//
+// NCPDP names: B1 = Bill, B2 = Reverse, E1 = CheckEligibility. A business
+// refusal (not covered, duplicate fill, wrong status) is NOT a gRPC error.
+// It comes back as rejected = true with a reason so the checkout saga can
+// branch on it. gRPC errors are for bad requests and infrastructure.
+service ClaimsService {
+  // CheckEligibility (E1) says whether a member is covered on a date and
+  // what their copay is. Read-only; no idempotency key.
+  rpc CheckEligibility(CheckEligibilityRequest) returns (CheckEligibilityResponse);
+  // Bill (B1) submits a fill for payment and returns the adjudicated split.
+  rpc Bill(BillRequest) returns (BillResponse);
+  // Reverse (B2) cancels a paid claim.
+  rpc Reverse(ReverseRequest) returns (ReverseResponse);
+  // GetClaim reads one claim.
+  rpc GetClaim(GetClaimRequest) returns (GetClaimResponse);
+}
+
+enum ClaimStatus {
+  CLAIM_STATUS_UNSPECIFIED = 0;
+  CLAIM_STATUS_PAID = 1;
+  CLAIM_STATUS_REJECTED = 2;
+  CLAIM_STATUS_REVERSED = 3;
+}
+
+message CheckEligibilityRequest {
+  string member_id = 1;
+  // service_date is YYYY-MM-DD. Coverage is checked on this date.
+  string service_date = 2;
+}
+
+message CheckEligibilityResponse {
+  bool covered = 1;
+  // reason is set when covered is false: "member_not_found", "member_inactive", "outside_coverage".
+  string reason = 2;
+  string plan_id = 3;
+  int64 copay_minor = 4;
+}
+
+message BillRequest {
+  string idempotency_key = 1;
+  string member_id = 2;
+  // ndc is the National Drug Code of the drug dispensed.
+  string ndc = 3;
+  int32 quantity = 4;
+  string service_date = 5;
+  // ingredient_cost_minor is the full price of the fill in minor units.
+  int64 ingredient_cost_minor = 6;
+}
+
+message BillResponse {
+  Outcome outcome = 1;
+}
+
+message ReverseRequest {
+  string idempotency_key = 1;
+  string claim_id = 2;
+}
+
+message ReverseResponse {
+  Outcome outcome = 1;
+}
+
+message GetClaimRequest {
+  string claim_id = 1;
+}
+
+message GetClaimResponse {
+  Claim claim = 1;
+}
+
+message Claim {
+  string id = 1;
+  string member_id = 2;
+  string ndc = 3;
+  int32 quantity = 4;
+  string service_date = 5;
+  int64 ingredient_cost_minor = 6;
+  ClaimStatus status = 7;
+  string reject_reason = 8;
+  int64 patient_pay_minor = 9;
+  int64 plan_paid_minor = 10;
+  google.protobuf.Timestamp submitted_at = 11;
+  google.protobuf.Timestamp reversed_at = 12;
+}
+
+// Outcome is shared by Bill and Reverse.
+message Outcome {
+  Claim claim = 1;
+  // rejected is true when a business rule refused the request.
+  bool rejected = 2;
+  // reason is a stable code: "member_not_found", "member_inactive",
+  // "outside_coverage", "duplicate_fill", "wrong_status", "not_found".
+  string reason = 3;
+}
