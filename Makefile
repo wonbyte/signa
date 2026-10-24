@@ -48,3 +48,53 @@ spec/check/%: $(TLA_JAR)
 .PHONY: spec/clean
 spec/clean:
 	rm -rf spec/states
+
+# ==================================================================================== #
+# DATABASE
+# ==================================================================================== #
+
+# Local Postgres for tests. Override on the command line or in the environment.
+# Example: make db/migrations/up service=payments
+PAYMENTS_DB_DSN ?= postgres://postgres@localhost:5432/signa_payments?sslmode=disable
+service ?= payments
+
+## db/migrations/new name=$1 service=$2: create a new migration pair
+.PHONY: db/migrations/new
+db/migrations/new:
+	@echo 'Creating migration files for ${name} in migrations/${service}...'
+	migrate create -seq -ext sql -dir ./migrations/${service} ${name}
+
+## db/migrations/up service=$1: apply all up migrations
+.PHONY: db/migrations/up
+db/migrations/up: confirm
+	@echo 'Running up migrations for ${service}...'
+	migrate -path ./migrations/${service} -database "$($(shell echo ${service} | tr a-z A-Z)_DB_DSN)" up
+
+## db/migrations/down service=$1: roll back one migration
+.PHONY: db/migrations/down
+db/migrations/down: confirm
+	migrate -path ./migrations/${service} -database "$($(shell echo ${service} | tr a-z A-Z)_DB_DSN)" down 1
+
+# ==================================================================================== #
+# QUALITY CONTROL
+# ==================================================================================== #
+
+## audit: tidy, format, vet, staticcheck, govulncheck, test
+.PHONY: audit
+audit:
+	@echo 'Tidying and verifying module dependencies...'
+	go mod tidy
+	go mod verify
+	@echo 'Formatting code...'
+	go fmt ./...
+	@echo 'Vetting code...'
+	go vet ./...
+	staticcheck ./...
+	govulncheck ./...
+	@echo 'Running tests...'
+	go test -race -vet=off ./...
+
+## test: run tests with the race detector
+.PHONY: test
+test:
+	go test -race ./...
