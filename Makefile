@@ -204,13 +204,26 @@ minikube/down:
 K8S_OVERLAYS = minikube gke
 
 .PHONY: k8s/validate
-k8s/validate:
+k8s/validate: k8s/migrations
 	@mkdir -p bin/k8s
 	@for o in $(K8S_OVERLAYS); do \
 		echo "=== $$o"; \
 		kustomize build --load-restrictor LoadRestrictionsNone deploy/k8s/overlays/$$o > bin/k8s/$$o.yaml || exit 1; \
 		kubeconform -strict -summary -kubernetes-version 1.33.0 bin/k8s/$$o.yaml || exit 1; \
 	done
+
+## k8s/migrations: fail if a file under migrations/ is not listed in the base kustomization
+# kustomize does not glob, so each migration file is listed by hand in
+# deploy/k8s/base/kustomization.yaml. A file that is missing there renders
+# fine and passes kubeconform, but the cluster never applies it. This check
+# catches that on every CI run.
+.PHONY: k8s/migrations
+k8s/migrations:
+	@missing=0; \
+	for f in migrations/*/*.sql; do \
+		grep -q "../../../$$f" deploy/k8s/base/kustomization.yaml || { echo "not in deploy/k8s/base/kustomization.yaml: $$f"; missing=1; }; \
+	done; \
+	exit $$missing
 
 # ==================================================================================== #
 # CLOUD (GCP)

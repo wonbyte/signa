@@ -249,6 +249,13 @@ func (r *Runner) RunOnce(ctx context.Context) (int, error) {
 			defer wg.Done()
 			defer func() { <-sem }()
 			_, locked, err := r.advance(ctx, id)
+			// Beat after each saga, not only after the pass. A pass over a
+			// full batch while a downstream service is down takes about
+			// batch / parallel * callTimeout, which can be longer than the
+			// liveness limit; per-saga beats keep the heartbeat fresh every
+			// callTimeout or so, so an outage elsewhere never looks like a
+			// wedged runner and never restarts checkout.
+			r.beat.Beat()
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
