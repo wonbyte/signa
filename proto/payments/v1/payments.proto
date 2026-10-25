@@ -1,0 +1,107 @@
+syntax = "proto3";
+
+package payments.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// PaymentsService handles the patient copay: authorize a hold, capture it,
+// refund it. Every write takes an idempotency key (S1). A business refusal
+// (S4 guards, expired hold) is NOT a gRPC error. It comes back as a normal
+// response with rejected = true and a reason, so the checkout saga can
+// branch on it. gRPC errors are for transport and infrastructure failures.
+service PaymentsService {
+  // Authorize puts amount on hold for ttl_seconds and returns a new payment.
+  rpc Authorize(AuthorizeRequest) returns (AuthorizeResponse);
+  // Capture moves amount from the hold to the pharmacy.
+  rpc Capture(CaptureRequest) returns (CaptureResponse);
+  // Refund moves amount from the pharmacy back to the patient.
+  rpc Refund(RefundRequest) returns (RefundResponse);
+  // Void releases whatever is still on hold, now. It always succeeds on an
+  // existing payment, even when nothing is left to release, so a saga can
+  // call it as a compensation without knowing the exact state.
+  rpc Void(VoidRequest) returns (VoidResponse);
+  // GetPayment reads one payment.
+  rpc GetPayment(GetPaymentRequest) returns (GetPaymentResponse);
+}
+
+// PaymentStatus mirrors payments.status in the database.
+enum PaymentStatus {
+  PAYMENT_STATUS_UNSPECIFIED = 0;
+  PAYMENT_STATUS_AUTHORIZED = 1;
+  PAYMENT_STATUS_CAPTURED = 2;
+  PAYMENT_STATUS_REFUNDED = 3;
+  PAYMENT_STATUS_EXPIRED = 4;
+  PAYMENT_STATUS_VOIDED = 5;
+}
+
+message AuthorizeRequest {
+  // Client-chosen key. Same key, same reply (S1).
+  string idempotency_key = 1;
+  // Amount in integer minor units (cents). Never a float.
+  int64 amount_minor = 2;
+  // How long the hold lives before the sweeper releases it (S9).
+  int64 ttl_seconds = 3;
+}
+
+message CaptureRequest {
+  string idempotency_key = 1;
+  string payment_id = 2;
+  int64 amount_minor = 3;
+}
+
+message RefundRequest {
+  string idempotency_key = 1;
+  string payment_id = 2;
+  int64 amount_minor = 3;
+}
+
+message VoidRequest {
+  string idempotency_key = 1;
+  string payment_id = 2;
+}
+
+message VoidResponse {
+  Outcome outcome = 1;
+}
+
+message GetPaymentRequest {
+  string payment_id = 1;
+}
+
+message Payment {
+  string id = 1;
+  PaymentStatus status = 2;
+  int64 authorized_minor = 3;
+  int64 captured_minor = 4;
+  int64 refunded_minor = 5;
+  int64 released_minor = 6;
+  google.protobuf.Timestamp expires_at = 7;
+  google.protobuf.Timestamp captured_at = 8;
+}
+
+// Outcome is shared by every write RPC. Each RPC wraps it in its own
+// response type so the API can grow per RPC without breaking the others.
+message Outcome {
+  Payment payment = 1;
+  // rejected is true when a business rule refused the request. The payment
+  // field then holds the current state, unchanged.
+  bool rejected = 2;
+  // reason is a stable machine-readable code such as "insufficient_authorization".
+  string reason = 3;
+}
+
+message AuthorizeResponse {
+  Outcome outcome = 1;
+}
+
+message CaptureResponse {
+  Outcome outcome = 1;
+}
+
+message RefundResponse {
+  Outcome outcome = 1;
+}
+
+message GetPaymentResponse {
+  Payment payment = 1;
+}

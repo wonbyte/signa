@@ -1,0 +1,150 @@
+# claims: gRPC service on 50052, backed by the claims database.
+#
+# Startup order is the same as payments: wait for Postgres and NATS, run the
+# idempotent migrations, then start. See payments.yaml for the reasoning.
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: claims
+  labels:
+    app: claims
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: claims
+  template:
+    metadata:
+      labels:
+        app: claims
+    spec:
+      # Pod-level: every container runs as uid 65532, the distroless nonroot uid
+      # from the Containerfile. runAsNonRoot is checked against that number.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: wait-deps
+          # busybox has "nc". nc -z only checks whether a TCP connection opens and
+          # sends no data. That is enough to know that Postgres and NATS are up.
+          image: docker.io/library/busybox:1.37.0
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              for t in postgres.signa.svc:5432 nats.signa.svc:4222; do
+                host=${t%:*}
+                port=${t#*:}
+                until nc -z -w 2 "$host" "$port"; do
+                  echo "waiting for $t"
+                  sleep 2
+                done
+                echo "$t is up"
+              done
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+        - name: migrate
+          # The official migrate image. Its entrypoint is the migrate binary, so
+          # the args below are its command line. $(CLAIMS_DB_DSN) is expanded by
+          # kubelet from the env block, not by a shell.
+          image: docker.io/migrate/migrate:v4.20.1
+          imagePullPolicy: IfNotPresent
+          args:
+            - -path=/migrations
+            - -database=$(CLAIMS_DB_DSN)
+            - up
+          env:
+            - name: CLAIMS_DB_DSN
+              value: postgres://postgres@postgres.signa.svc:5432/signa_claims?sslmode=disable
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: migrations
+              mountPath: /migrations
+              readOnly: true
+      containers:
+        - name: claims
+          # signa/claims:dev is the image built by make containers/build. The
+          # overlay sets the tag. The pull policy is IfNotPresent so that the
+          # node uses the image loaded by make minikube/load and does not try
+          # a registry.
+          image: signa/claims:dev
+          imagePullPolicy: IfNotPresent
+          # No args: the flags default to :50052 and to $NATS_URL. The DSN comes
+          # from the env below, because the flag fallback reads $CLAIMS_DB_DSN.
+          env:
+            - name: CLAIMS_DB_DSN
+              value: postgres://postgres@postgres.signa.svc:5432/signa_claims?sslmode=disable
+            - name: NATS_URL
+              value: nats://nats.signa.svc:4222
+            # OTEL_EXPORTER_OTLP_ENDPOINT is the URL form the OTel spec uses. The
+            # http:// scheme means plaintext inside the cluster. internal/telemetry
+            # also accepts a bare host:port; the URL is used here because it is
+            # the standard spelling of this variable.
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-collector.signa.svc:4317
+            - name: OTEL_SERVICE_NAME
+              value: claims
+          ports:
+            - name: grpc
+              containerPort: 50052
+          readinessProbe:
+            # kubelet's native gRPC probe, Kubernetes 1.24 and later. The service
+            # registers the standard gRPC health service, so an empty service name
+            # checks the whole server.
+            grpc:
+              port: 50052
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            # The root file system is read-only. The service writes nothing to it,
+            # and a read-only root stops a compromised process from changing its
+            # own binary or config.
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            # Go's runtime and some libraries use /tmp. The emptyDir gives it a
+            # writable place without making the whole root writable.
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: migrations
+          configMap:
+            name: migrations-claims
+        - name: tmp
+          emptyDir: {}

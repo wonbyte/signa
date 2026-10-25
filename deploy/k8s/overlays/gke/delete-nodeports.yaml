@@ -1,0 +1,18 @@
+# Strategic merge patch that removes the two NodePort Services from the base:
+# checkout-nodeport (30080) and jaeger-ui-nodeport (30686). NodePorts are a
+# minikube convenience for reaching services from the host. A GKE node has no
+# host-reachable port for them, so the ports are not reachable on the cluster.
+# Use kubectl port-forward to reach checkout or the Jaeger UI instead.
+#
+# The ClusterIP Services checkout and jaeger stay. Only the NodePort copies are removed.
+apiVersion: v1
+kind: Service
+metadata:
+  name: checkout-nodeport
+$patch: delete
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jaeger-ui-nodeport
+$patch: delete

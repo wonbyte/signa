@@ -1,0 +1,65 @@
+# Base manifests for the signa stack. Every overlay builds on this directory.
+#
+# This file is read by kustomize from deploy/k8s/base, but the migrations it
+# embeds live at the repository root (migrations/<service>/). Kustomize refuses
+# files outside its root by default, so the Makefile builds with
+# "--load-restrictor LoadRestrictionsNone". That lets the migration files stay
+# in one place instead of being copied into deploy/k8s, where they would drift.
+# A symlink does not get around the rule (kustomize rejects it too).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Every object in the stack goes into this namespace. The app Services are
+# addressed as <name>.signa.svc in env vars, which only works if the namespace
+# is "signa".
+namespace: signa
+
+resources:
+  - namespace.yaml
+  - postgres.yaml
+  - nats.yaml
+  - otel-collector.yaml
+  - jaeger.yaml
+  - payments.yaml
+  - claims.yaml
+  - remittance.yaml
+  - checkout.yaml
+
+# One ConfigMap per service holds that service's migration files. The migrate
+# init container in each service Deployment mounts it at /migrations.
+#
+# Why a ConfigMap and not an image: the official migrate image has no migration
+# files of its own, and building an image per service just for SQL would add a
+# build step. A ConfigMap is generated from the same files that CI runs, so the
+# schema the service expects and the schema the cluster applies come from the
+# same source.
+#
+# Why explicit file lists and not a directory glob: kustomize does not glob.
+# Each file is named, so adding a migration means adding a line here. That
+# makes a missing migration visible in review. The up and down files are both
+# included so the same ConfigMap also works for "migrate down" by hand.
+configMapGenerator:
+  - name: migrations-payments
+    files:
+      - ../../../migrations/payments/000001_create_payments_schema.up.sql
+      - ../../../migrations/payments/000001_create_payments_schema.down.sql
+      - ../../../migrations/payments/000002_create_outbox.up.sql
+      - ../../../migrations/payments/000002_create_outbox.down.sql
+  - name: migrations-claims
+    files:
+      - ../../../migrations/claims/000001_create_claims_schema.up.sql
+      - ../../../migrations/claims/000001_create_claims_schema.down.sql
+  - name: migrations-remittance
+    files:
+      - ../../../migrations/remittance/000001_create_remittance_schema.up.sql
+      - ../../../migrations/remittance/000001_create_remittance_schema.down.sql
+  - name: migrations-checkout
+    files:
+      - ../../../migrations/checkout/000001_create_checkout_schema.up.sql
+      - ../../../migrations/checkout/000001_create_checkout_schema.down.sql
+  # postgres-init is the database-creation script for the Postgres StatefulSet.
+  # It is defined here, not in postgres.yaml, so kustomize rewrites its hashed
+  # name in the volume reference automatically.
+  - name: postgres-init
+    files:
+      - 00-create-databases.sql=postgres/00-create-databases.sql

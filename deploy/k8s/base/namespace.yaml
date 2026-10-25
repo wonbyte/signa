@@ -1,0 +1,6 @@
+# The namespace that holds the whole signa stack. Created here so that a plain
+# "kustomize build" output applies to an empty cluster without a separate step.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: signa

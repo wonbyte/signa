@@ -1,0 +1,133 @@
+# JSON6902 patch for the remittance Deployment, applied on top of the base for GKE.
+#
+# Op order matters. Each op's index refers to the list as it looks after the ops
+# before it:
+#   op 1 adds serviceAccountName. It adds no list entries, so no index moves.
+#   op 2 and op 3 use initContainers indexes 0 (wait-deps) and 1 (migrate), as the
+#        base has them.
+#   op 4 replaces the app container env list. containers has one entry, index 0.
+#   op 5 inserts cloud-sql-proxy at initContainers index 0. This moves wait-deps to
+#        1 and migrate to 2, so it must be last. Ops 2 and 3 are finished by then.
+#
+# The env lists are replaced whole, not merged. A strategic merge appends new
+# entries at the end, but DB_PASSWORD must come before the DSN, because kubelet
+# expands $(DB_PASSWORD) only from variables defined earlier in the same list.
+#
+# The DSN uses sslmode=disable. That is correct here: the proxy already encrypts
+# the connection to Cloud SQL, and the hop from the app to the proxy stays on
+# localhost (127.0.0.1) inside the pod.
+#
+# wait-deps also waits for claims on 50052. Remittance consumes the CLAIMS stream
+# that the claims service creates at startup, so it must not start before claims.
+
+# op 1: run as the Workload Identity ServiceAccount. See serviceaccount.yaml.
+- op: add
+  path: /spec/template/spec/serviceAccountName
+  value: signa-app
+
+# op 2: wait-deps waits for NATS and for claims. Postgres is reached through the
+# local proxy, which has its own startup probe. Waiting for postgres.signa.svc
+# would hang forever, because that Service no longer exists on GKE.
+- op: replace
+  path: /spec/template/spec/initContainers/0/command
+  value:
+    - sh
+    - -c
+    - |
+      for t in nats.signa.svc:4222 claims.signa.svc:50052; do
+        host=${t%:*}
+        port=${t#*:}
+        until nc -z -w 2 "$host" "$port"; do
+          echo "waiting for $t"
+          sleep 2
+        done
+        echo "$t is up"
+      done
+
+# op 3: the migrate container gets DB_PASSWORD first, then the DSN that uses it.
+- op: replace
+  path: /spec/template/spec/initContainers/1/env
+  value:
+    - name: DB_PASSWORD
+      valueFrom:
+        secretKeyRef:
+          name: signa-db
+          key: password
+    - name: REMITTANCE_DB_DSN
+      value: "postgres://signa:$(DB_PASSWORD)@127.0.0.1:5432/signa_remittance?sslmode=disable"
+
+# op 4: the app container env. DB_PASSWORD comes first, then the DSN, then the
+# other variables from the base, copied as they are there.
+- op: replace
+  path: /spec/template/spec/containers/0/env
+  value:
+    - name: DB_PASSWORD
+      valueFrom:
+        secretKeyRef:
+          name: signa-db
+          key: password
+    - name: REMITTANCE_DB_DSN
+      value: "postgres://signa:$(DB_PASSWORD)@127.0.0.1:5432/signa_remittance?sslmode=disable"
+    - name: NATS_URL
+      value: nats://nats.signa.svc:4222
+    - name: OTEL_EXPORTER_OTLP_ENDPOINT
+      value: http://otel-collector.signa.svc:4317
+    - name: OTEL_SERVICE_NAME
+      value: remittance
+
+# op 5 (last): the Cloud SQL Auth Proxy as a native sidecar. An init container with
+# restartPolicy: Always starts before the other init containers and keeps running
+# next to the app. The startupProbe matters: kubelet starts the next init container
+# (migrate) only after this probe passes. Without it, migrate would race the proxy.
+- op: add
+  path: /spec/template/spec/initContainers/0
+  value:
+    name: cloud-sql-proxy
+    restartPolicy: Always
+    image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.26.3
+    args: ["--private-ip", "--structured-logs", "--port=5432", "signa-512617:us-central1:signa-pg"]
+    env:
+      - name: CSQL_PROXY_HEALTH_CHECK
+        value: "true"
+      - name: CSQL_PROXY_HTTP_ADDRESS
+        value: "0.0.0.0"
+      - name: CSQL_PROXY_HTTP_PORT
+        value: "9801"
+    ports:
+      - name: health
+        containerPort: 9801
+    startupProbe:
+      httpGet:
+        path: /startup
+        port: 9801
+      periodSeconds: 1
+      failureThreshold: 60
+      timeoutSeconds: 10
+    livenessProbe:
+      httpGet:
+        path: /liveness
+        port: 9801
+      periodSeconds: 10
+      failureThreshold: 3
+      timeoutSeconds: 10
+    readinessProbe:
+      httpGet:
+        path: /readiness
+        port: 9801
+      initialDelaySeconds: 10
+      periodSeconds: 10
+      failureThreshold: 6
+      timeoutSeconds: 10
+    securityContext:
+      runAsNonRoot: true
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi

@@ -1,0 +1,122 @@
+# Postgres for LOCAL use only (minikube on rootless Podman).
+#
+# ============================================================================
+# WARNING: POSTGRES_HOST_AUTH_METHOD=trust below lets ANY client connect as ANY
+# user with no password. That is acceptable only on a laptop cluster that no
+# one else can reach. It must NEVER be deployed to a shared or cloud cluster.
+#
+# In the cloud (deploy/k8s/overlays/gke) there is no Postgres pod and no trust
+# rule. The services reach Cloud SQL through the Cloud SQL Auth Proxy sidecar,
+# which authenticates to Google with Workload Identity; the database user has
+# a generated password that lives in Secret Manager and is mounted as a
+# Kubernetes Secret. This manifest is not the template for that setup.
+# ============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  labels:
+    app: postgres
+spec:
+  # ClusterIP is the default. Only pods inside the cluster reach Postgres. The
+  # service DNS name postgres.signa.svc is what the DSNs in the app Deployments
+  # use.
+  type: ClusterIP
+  selector:
+    app: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  labels:
+    app: postgres
+spec:
+  # A StatefulSet keeps the pod name (postgres-0) and its volume stable across
+  # restarts. A Deployment would create a new pod name each time, and the data
+  # volume would not follow reliably. serviceName must name the Service above
+  # so that the pod gets a stable DNS record.
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      # Pod-level security. postgres uid 999 is the user the official image
+      # runs as. Starting directly as 999 (not as root and then switching)
+      # keeps the container from ever holding root. fsGroup makes the PVC
+      # writable for that group.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: docker.io/library/postgres:16
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            # See the WARNING at the top of this file.
+            - name: POSTGRES_HOST_AUTH_METHOD
+              value: trust
+            # The default superuser is "postgres". It has no password because of
+            # the trust rule above.
+            - name: POSTGRES_USER
+              value: postgres
+            # PGDATA points at a subdirectory of the mount, not the mount itself.
+            # A PVC's root often holds a lost+found directory, and initdb refuses
+            # a non-empty data directory. A subdirectory avoids that.
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          readinessProbe:
+            # pg_isready reports whether the server accepts connections. Pods
+            # that depend on Postgres wait on the init containers in their own
+            # Deployments, not on this probe.
+            exec:
+              command: ["pg_isready", "-U", "postgres", "-h", "127.0.0.1", "-p", "5432"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            # The init SQL runs once, on the first start with an empty data
+            # directory. See postgres/00-create-databases.sql.
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+      volumes:
+        - name: init
+          configMap:
+            # The name is the generated one, for example postgres-init-<hash>.
+            # kustomize rewrites it to match the generated ConfigMap.
+            name: postgres-init
+  # The PVC template gives the data volume 1Gi. Local minikube uses the default
+  # local-path storage class. ReadWriteOnce is enough for one replica.
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi

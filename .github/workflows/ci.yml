@@ -1,0 +1,145 @@
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: auto
+  PG_DSN_BASE: postgres://postgres@localhost:5432
+  SIGNA_TEST_PAYMENTS_DSN: postgres://postgres@localhost:5432/signa_payments?sslmode=disable
+  SIGNA_TEST_CLAIMS_DSN: postgres://postgres@localhost:5432/signa_claims?sslmode=disable
+  SIGNA_TEST_CHECKOUT_DSN: postgres://postgres@localhost:5432/signa_checkout?sslmode=disable
+  SIGNA_TEST_REMITTANCE_DSN: postgres://postgres@localhost:5432/signa_remittance?sslmode=disable
+  SIGNA_TEST_NATS_URL: nats://127.0.0.1:4222
+
+jobs:
+  # go: format, vet, staticcheck, govulncheck, proto drift, and the full
+  # integration test suite against real Postgres and NATS JetStream.
+  go:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install tools
+        run: |
+          go install -tags 'postgres' github.com/golang-migrate/migrate/v4/cmd/migrate@latest
+          go install honnef.co/go/tools/cmd/staticcheck@latest
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          go install github.com/bufbuild/buf/cmd/buf@latest
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
+          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
+          go install github.com/nats-io/nats-server/v2@latest
+          go install sigs.k8s.io/kustomize/kustomize/v5@latest
+          go install github.com/yannh/kubeconform/cmd/kubeconform@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      # GitHub service containers cannot pass command-line flags, and
+      # JetStream needs -js. So the broker runs as a background step.
+      - name: Start NATS JetStream
+        run: |
+          nohup nats-server -js -sd "$RUNNER_TEMP/nats" -p 4222 > "$RUNNER_TEMP/nats.log" 2>&1 &
+          for i in $(seq 1 20); do
+            (echo > /dev/tcp/127.0.0.1/4222) 2>/dev/null && break
+            sleep 0.5
+          done
+
+      - name: Create databases and run migrations
+        run: |
+          for svc in payments claims checkout remittance; do
+            psql "$PG_DSN_BASE/postgres" -qc "CREATE DATABASE signa_$svc"
+            migrate -path "./migrations/$svc" -database "$PG_DSN_BASE/signa_$svc?sslmode=disable" up
+          done
+
+      - name: Format check
+        run: test -z "$(gofmt -l . | tee /dev/stderr)"
+
+      - name: ASCII only in sources
+        run: |
+          if grep -rnP '[^\x00-\x7F]' internal cmd proto spec migrations deploy .github Makefile; then
+            echo "non-ASCII character found" >&2; exit 1
+          fi
+
+      - name: Proto lint and generated code drift
+        run: |
+          buf lint
+          buf generate
+          git diff --exit-code -- internal/pb
+
+      - name: Vet, staticcheck, govulncheck
+        run: |
+          go vet ./...
+          staticcheck ./...
+          govulncheck ./...
+
+      - name: Test with race detector
+        run: go test -race -count=1 ./...
+
+      # The manifests must render and pass schema validation on every push,
+      # so a broken deploy/ never waits for someone to start minikube or GKE.
+      - name: Validate Kubernetes manifests
+        run: make k8s/validate
+
+  # terraform: format and schema validation of deploy/terraform. No cloud
+  # credentials: -backend=false skips the state bucket, and validate only
+  # checks the configuration against the provider schemas.
+  terraform:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.17.0"
+      - name: Format check
+        run: terraform fmt -recursive -check -diff deploy/terraform
+      - name: Validate
+        run: |
+          terraform -chdir=deploy/terraform init -backend=false -input=false
+          terraform -chdir=deploy/terraform validate
+
+  # containers: the Containerfile targets Podman but is Docker-compatible, and
+  # the runner has Docker. Building every service proves the recipe (module
+  # download layer, static build, distroless runtime) without a registry push.
+  containers:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service: [payments, claims, checkout, remittance]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build --build-arg SERVICE=${{ matrix.service }} -f deploy/containers/Containerfile -t signa/${{ matrix.service }}:ci .
+      - name: Image starts and prints help
+        run: docker run --rm signa/${{ matrix.service }}:ci -help 2>&1 | head -5
+
+  # spec: every TLA+ model must pass TLC. Java is the only requirement.
+  spec:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Model check
+        run: make spec/check

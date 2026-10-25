@@ -1,0 +1,65 @@
+syntax = "proto3";
+
+package remittance.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// RemittanceService records what the plan pays on each claim. The plan's
+// share of a claim is learned from the claims events; this API is where
+// the money arrives (a remittance advice in the real world) and where the
+// settlement can be read back. A business refusal is rejected = true with
+// a reason, not a gRPC error.
+service RemittanceService {
+  // RecordRemittance appends one settlement line for a claim (S10 guard:
+  // settled never exceeds billed).
+  rpc RecordRemittance(RecordRemittanceRequest) returns (RecordRemittanceResponse);
+  // GetSettlement reads the settlement of one claim.
+  rpc GetSettlement(GetSettlementRequest) returns (GetSettlementResponse);
+}
+
+enum SettlementStatus {
+  SETTLEMENT_STATUS_UNSPECIFIED = 0;
+  SETTLEMENT_STATUS_BILLED = 1;
+  SETTLEMENT_STATUS_REVERSED = 2;
+}
+
+message RecordRemittanceRequest {
+  string idempotency_key = 1;
+  string claim_id = 2;
+  // amount_minor is the plan payment in minor units. Positive.
+  int64 amount_minor = 3;
+}
+
+message RecordRemittanceResponse {
+  Outcome outcome = 1;
+}
+
+message GetSettlementRequest {
+  string claim_id = 1;
+}
+
+message GetSettlementResponse {
+  Settlement settlement = 1;
+}
+
+message SettlementLine {
+  int64 amount_minor = 1;
+  string txn_id = 2;
+  google.protobuf.Timestamp created_at = 3;
+}
+
+message Settlement {
+  string claim_id = 1;
+  string member_id = 2;
+  SettlementStatus status = 3;
+  int64 billed_minor = 4;
+  int64 settled_minor = 5;
+  repeated SettlementLine lines = 6;
+}
+
+message Outcome {
+  Settlement settlement = 1;
+  bool rejected = 2;
+  // reason: "not_found", "over_billed", "claim_reversed".
+  string reason = 3;
+}

@@ -1,0 +1,26 @@
+# minikube overlay: the local cluster on rootless Podman. It builds on the base and
+# only pins the image names and tags the Makefile builds and loads.
+#
+# The images are tagged signa/<service>:dev. The images field rewrites the
+# base's names, so a later registry or tag change can happen here without
+# editing the base. Nothing else is changed for kind: the NodePort mapping lives
+# in the base because the base already defines the NodePort Services.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+
+images:
+  - name: signa/payments
+    newName: signa/payments
+    newTag: dev
+  - name: signa/claims
+    newName: signa/claims
+    newTag: dev
+  - name: signa/checkout
+    newName: signa/checkout
+    newTag: dev
+  - name: signa/remittance
+    newName: signa/remittance
+    newTag: dev

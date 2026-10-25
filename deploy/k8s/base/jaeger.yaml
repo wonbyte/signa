@@ -1,0 +1,105 @@
+# Jaeger all-in-one: collector, storage and UI in one process, with in-memory
+# storage. Good enough for local debugging. Traces are lost when the pod
+# restarts, which is acceptable for a local cluster and is not a production setup.
+apiVersion: v1
+kind: Service
+metadata:
+  name: jaeger
+  labels:
+    app: jaeger
+spec:
+  type: ClusterIP
+  selector:
+    app: jaeger
+  ports:
+    # OTLP gRPC: the collector sends traces here.
+    - name: otlp-grpc
+      port: 4317
+      targetPort: otlp-grpc
+    # The web UI. Inside the cluster it is reached through jaeger-ui-nodeport
+    # below, or with kubectl port-forward.
+    - name: ui
+      port: 16686
+      targetPort: ui
+---
+# NodePort for the Jaeger UI, so a browser on the host can open it without
+# port-forward: NodePort 30686. `make minikube/url` prints the URL.
+apiVersion: v1
+kind: Service
+metadata:
+  name: jaeger-ui-nodeport
+  labels:
+    app: jaeger
+spec:
+  type: NodePort
+  selector:
+    app: jaeger
+  ports:
+    - name: ui
+      port: 16686
+      targetPort: ui
+      nodePort: 30686
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jaeger
+  labels:
+    app: jaeger
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: jaeger
+  template:
+    metadata:
+      labels:
+        app: jaeger
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        # 10001 is the user the jaegertracing image runs as.
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: jaeger
+          image: docker.io/jaegertracing/all-in-one:1.67.0
+          imagePullPolicy: IfNotPresent
+          env:
+            # Jaeger's OTLP receiver is off by default. Turn it on so the
+            # collector's otlp exporter can deliver traces on port 4317.
+            - name: COLLECTOR_OTLP_ENABLED
+              value: "true"
+          ports:
+            - name: otlp-grpc
+              containerPort: 4317
+            - name: ui
+              containerPort: 16686
+          readinessProbe:
+            httpGet:
+              path: /
+              port: ui
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            # Jaeger may write a little to /tmp. Give it a writable empty
+            # directory, so the root file system can stay read-only.
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}

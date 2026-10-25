@@ -1,0 +1,70 @@
+# GKE Autopilot overlay: the cloud cluster in project signa-512617, region us-central1.
+# It builds on the base and changes only what differs in the cloud: no Postgres pod
+# (Cloud SQL is used instead), no NodePort Services (use kubectl port-forward),
+# Workload Identity for the pods, the Cloud SQL Auth Proxy as a sidecar, and images
+# from Artifact Registry.
+#
+# The base stays the single source of truth for everything else. This file only
+# describes the cloud differences, so the two environments cannot drift apart
+# silently.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# The base sets namespace: signa, but a namespace set in the base does not reach
+# resources added by this overlay. Setting it here puts serviceaccount.yaml in the
+# same namespace as the pods that use it.
+namespace: signa
+
+resources:
+  - ../../base
+  - serviceaccount.yaml
+
+# The deploy workflow sets the real tag with "kustomize edit set image", so the
+# tag here is only a placeholder. "latest" is never deployed as is.
+images:
+  - name: signa/payments
+    newName: us-central1-docker.pkg.dev/signa-512617/signa/payments
+    newTag: latest
+  - name: signa/claims
+    newName: us-central1-docker.pkg.dev/signa-512617/signa/claims
+    newTag: latest
+  - name: signa/checkout
+    newName: us-central1-docker.pkg.dev/signa-512617/signa/checkout
+    newTag: latest
+  - name: signa/remittance
+    newName: us-central1-docker.pkg.dev/signa-512617/signa/remittance
+    newTag: latest
+
+# Patches run in the order listed. Deletes come first so that the JSON6902
+# patches for the four services never touch an object that is about to be removed.
+patches:
+  # Removes the in-cluster Postgres (StatefulSet and Service) and the generated
+  # postgres-init ConfigMap. On GKE the data lives in Cloud SQL.
+  - path: delete-postgres.yaml
+  # Removes the two NodePort Services. NodePorts are a minikube convenience.
+  - path: delete-nodeports.yaml
+  # Per-service changes. Each file has its own explanation of the op order.
+  - path: payments.yaml
+    target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: payments
+  - path: claims.yaml
+    target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: claims
+  - path: remittance.yaml
+    target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: remittance
+  - path: checkout.yaml
+    target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: checkout
