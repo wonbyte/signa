@@ -5,10 +5,11 @@
 # user with no password. That is acceptable only on a laptop cluster that no
 # one else can reach. It must NEVER be deployed to a shared or cloud cluster.
 #
-# In the cloud the services use Cloud SQL with IAM database authentication
-# (Cloud SQL Auth Proxy or the connector library). There is no Postgres pod
-# there, no password, and no trust rule. This manifest is not the template for
-# that setup.
+# In the cloud (deploy/k8s/overlays/gke) there is no Postgres pod and no trust
+# rule. The services reach Cloud SQL through the Cloud SQL Auth Proxy sidecar,
+# which authenticates to Google with Workload Identity; the database user has
+# a generated password that lives in Secret Manager and is mounted as a
+# Kubernetes Secret. This manifest is not the template for that setup.
 # ============================================================================
 apiVersion: v1
 kind: Service

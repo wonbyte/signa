@@ -1,0 +1,31 @@
+# Strategic merge patch that removes the in-cluster Postgres from the base. On GKE
+# the databases live in Cloud SQL, and the pods reach them through the Cloud SQL
+# Auth Proxy on 127.0.0.1:5432, so no Postgres pod is needed.
+#
+# "$patch: delete" removes the object with the same kind and name. Three objects
+# are removed:
+#   - the StatefulSet postgres (the server itself)
+#   - the Service postgres (the DNS name the base DSNs used)
+#   - the postgres-init ConfigMap (the generated database-creation script that
+#     only the StatefulSet mounted). Leaving it would leave an unused Postgres
+#     object in the cluster.
+#
+# The ConfigMap name in the base carries a content hash, but kustomize applies
+# patches to the final, hashed name, so it matches by its base name.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+$patch: delete
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+$patch: delete
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-init
+$patch: delete

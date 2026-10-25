@@ -1,0 +1,128 @@
+# deploy: build the four images, push them to Artifact Registry, and roll the
+# GKE Autopilot cluster to the new tag.
+#
+# Authentication is Workload Identity Federation: GitHub mints an OIDC token
+# for this workflow run, Google exchanges it for a short-lived token as the
+# signa-deployer service account, and nothing long-lived is stored in GitHub.
+# deploy/terraform creates the pool, the provider, and the account; the three
+# repository variables below come from its outputs.
+#
+# Runs on every push to main and on demand. One run at a time: a second push
+# waits instead of racing the first one's rollout.
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-gke
+  cancel-in-progress: false
+
+env:
+  REGION: us-central1
+  CLUSTER: signa
+  REGISTRY: us-central1-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/signa
+  SERVICES: payments claims checkout remittance
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check repository variables
+        run: |
+          for v in GCP_PROJECT_ID GCP_WIF_PROVIDER GCP_DEPLOYER_SA; do
+            if [ -z "${!v}" ]; then
+              echo "repository variable $v is not set; see deploy/terraform/README.md" >&2
+              exit 1
+            fi
+          done
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
+          GCP_DEPLOYER_SA: ${{ vars.GCP_DEPLOYER_SA }}
+
+      - uses: google-github-actions/auth@v3
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SA }}
+
+      # setup-gcloud picks up the credentials the auth step wrote, so the
+      # gcloud calls below (configure-docker, secrets) run as the deployer.
+      - uses: google-github-actions/setup-gcloud@v3
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # Same kustomize as CI, so the render here is the one k8s/validate checked.
+      - name: Install kustomize
+        run: |
+          go install sigs.k8s.io/kustomize/kustomize/v5@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Configure docker for Artifact Registry
+        run: gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
+
+      # The tag is the commit sha: an image is traceable to its source, and a
+      # re-run of the same commit is a no-op push.
+      - name: Build and push images
+        run: |
+          for svc in $SERVICES; do
+            docker build --build-arg SERVICE="$svc" \
+              -f deploy/containers/Containerfile \
+              -t "$REGISTRY/$svc:$GITHUB_SHA" .
+            docker push "$REGISTRY/$svc:$GITHUB_SHA"
+          done
+
+      - uses: google-github-actions/get-gke-credentials@v3
+        with:
+          cluster_name: ${{ env.CLUSTER }}
+          location: ${{ env.REGION }}
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+
+      # get-gke-credentials writes a kubeconfig with a short-lived token, so no
+      # auth plugin is needed. Native sidecar containers (the Cloud SQL Auth
+      # Proxy in the overlay) need Kubernetes 1.29 or later; the server version
+      # is printed so a failure on an old cluster is easy to read.
+      - name: Cluster version
+        run: kubectl version
+
+      # The database password lives in Secret Manager (written by Terraform).
+      # It becomes the Kubernetes Secret the overlay mounts. create + apply
+      # makes the step idempotent: a changed password is updated, an unchanged
+      # one is a no-op. The namespace must exist before the Secret.
+      - name: Write database secret
+        run: |
+          pw="$(gcloud secrets versions access latest --secret=signa-db-password)"
+          echo "::add-mask::$pw"
+          kubectl create namespace signa --dry-run=client -o yaml | kubectl apply -f -
+          kubectl -n signa create secret generic signa-db \
+            --from-literal=password="$pw" \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      # --load-restrictor LoadRestrictionsNone: the base reads the migration
+      # files from the repository root (see deploy/k8s/base/kustomization.yaml).
+      - name: Apply manifests
+        run: |
+          cd deploy/k8s/overlays/gke
+          for svc in $SERVICES; do
+            kustomize edit set image "signa/$svc=$REGISTRY/$svc:$GITHUB_SHA"
+          done
+          kustomize build --load-restrictor LoadRestrictionsNone . | kubectl apply -f -
+
+      - name: Wait for rollout
+        run: |
+          for svc in $SERVICES; do
+            kubectl -n signa rollout status "deployment/$svc" --timeout=10m
+          done
+          kubectl -n signa get pods

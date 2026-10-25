@@ -193,14 +193,75 @@ minikube/url:
 minikube/down:
 	$(MINIKUBE) delete
 
-## k8s/validate: render the minikube overlay and check it with kustomize and kubeconform (no cluster needed)
+## k8s/validate: render every overlay and check it with kustomize and kubeconform (no cluster needed)
 # Needs no cluster, but kubeconform fetches Kubernetes schemas over the network
-# on first use. The render goes to bin/k8s/rendered.yaml first, so a kustomize
+# on first use. Each render goes to bin/k8s/<overlay>.yaml first, so a kustomize
 # failure stops the target before kubeconform runs. Plain sh has no pipefail, so
 # a pipe would hide that failure. -strict rejects unknown fields. The Kubernetes
-# version is pinned so the result does not change when kubeconform updates.
+# version is pinned so the result does not change when kubeconform updates; 1.33
+# is the first version where init containers with restartPolicy (the Cloud SQL
+# Auth Proxy sidecar in the gke overlay) are generally available.
+K8S_OVERLAYS = minikube gke
+
 .PHONY: k8s/validate
 k8s/validate:
 	@mkdir -p bin/k8s
-	kustomize build --load-restrictor LoadRestrictionsNone deploy/k8s/overlays/minikube > bin/k8s/rendered.yaml
-	kubeconform -strict -summary -kubernetes-version 1.31.0 bin/k8s/rendered.yaml
+	@for o in $(K8S_OVERLAYS); do \
+		echo "=== $$o"; \
+		kustomize build --load-restrictor LoadRestrictionsNone deploy/k8s/overlays/$$o > bin/k8s/$$o.yaml || exit 1; \
+		kubeconform -strict -summary -kubernetes-version 1.33.0 bin/k8s/$$o.yaml || exit 1; \
+	done
+
+# ==================================================================================== #
+# CLOUD (GCP)
+# ==================================================================================== #
+
+# Terraform for the GCP environment (GKE Autopilot, Cloud SQL, Artifact
+# Registry, Workload Identity Federation). It runs as you, from Cloud Shell or a
+# machine with gcloud auth; the deploy workflow never runs Terraform. The
+# one-time steps (state bucket, GitHub variables) are in deploy/terraform/README.md.
+TF_DIR = deploy/terraform
+TF = terraform -chdir=$(TF_DIR)
+
+## tf/init: download providers and connect to the state bucket
+.PHONY: tf/init
+tf/init:
+	$(TF) init -input=false
+
+## tf/fmt: format and validate the Terraform files (no cloud access needed after tf/init)
+.PHONY: tf/fmt
+tf/fmt:
+	terraform fmt -recursive $(TF_DIR)
+	$(TF) validate
+
+## tf/plan: show what apply would change
+.PHONY: tf/plan
+tf/plan:
+	$(TF) plan -input=false
+
+## tf/apply: create or update the cloud environment (15 to 25 minutes the first time)
+.PHONY: tf/apply
+tf/apply: confirm
+	$(TF) apply -input=false
+
+## tf/output: print the outputs, including the three GitHub repository variables
+.PHONY: tf/output
+tf/output:
+	$(TF) output
+
+## tf/destroy: delete the whole cloud environment, including the database
+.PHONY: tf/destroy
+tf/destroy: confirm
+	$(TF) destroy -input=false
+
+## gke/credentials: point kubectl at the GKE cluster
+.PHONY: gke/credentials
+gke/credentials:
+	gcloud container clusters get-credentials signa --region us-central1 --project signa-512617
+
+## gke/forward: port-forward the checkout API (8080) and Jaeger UI (16686) from the cluster to this machine
+.PHONY: gke/forward
+gke/forward:
+	kubectl -n signa port-forward service/checkout 8080:8080 & \
+	kubectl -n signa port-forward service/jaeger 16686:16686 & \
+	wait

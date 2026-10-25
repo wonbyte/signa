@@ -7,7 +7,8 @@ container is started by rootless Podman, so no root access and no Docker daemon
 are needed.
 
 Local only. Postgres accepts connections without a password. Do not use this
-setup anywhere but your machine. The cloud setup uses Cloud SQL with IAM.
+setup anywhere but your machine. The cloud setup (GKE Autopilot and Cloud SQL)
+is in `deploy/terraform/README.md`.
 
 ## What you need
 

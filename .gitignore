@@ -4,3 +4,7 @@ bin/
 # TLC model checker output
 spec/states/
 spec/*.out
+
+# Terraform provider cache and plan files
+deploy/terraform/.terraform/
+*.tfplan

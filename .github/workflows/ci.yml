@@ -76,7 +76,7 @@ jobs:
 
       - name: ASCII only in sources
         run: |
-          if grep -rnP '[^\x00-\x7F]' internal cmd proto spec migrations Makefile; then
+          if grep -rnP '[^\x00-\x7F]' internal cmd proto spec migrations deploy .github Makefile; then
             echo "non-ASCII character found" >&2; exit 1
           fi
 
@@ -96,9 +96,26 @@ jobs:
         run: go test -race -count=1 ./...
 
       # The manifests must render and pass schema validation on every push,
-      # so a broken deploy/ never waits for someone to start minikube.
+      # so a broken deploy/ never waits for someone to start minikube or GKE.
       - name: Validate Kubernetes manifests
         run: make k8s/validate
+
+  # terraform: format and schema validation of deploy/terraform. No cloud
+  # credentials: -backend=false skips the state bucket, and validate only
+  # checks the configuration against the provider schemas.
+  terraform:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.17.0"
+      - name: Format check
+        run: terraform fmt -recursive -check -diff deploy/terraform
+      - name: Validate
+        run: |
+          terraform -chdir=deploy/terraform init -backend=false -input=false
+          terraform -chdir=deploy/terraform validate
 
   # containers: the Containerfile targets Podman but is Docker-compatible, and
   # the runner has Docker. Building every service proves the recipe (module

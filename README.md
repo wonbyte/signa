@@ -137,6 +137,17 @@ images, start the cluster, load, deploy, port-forward, and open Jaeger.
     make minikube/load
     make minikube/deploy
 
+## Run it on GCP
+
+`deploy/terraform/README.md` is the cloud path: Terraform creates a GKE
+Autopilot cluster, Cloud SQL PostgreSQL 16, Artifact Registry, and Workload
+Identity Federation; a GitHub Actions workflow builds the images and deploys on
+every push to `main`. Terraform runs from Cloud Shell:
+
+    make tf/init
+    make tf/apply
+    make tf/output     # the three GitHub variables the deploy workflow needs
+
 ## Layout
 
     cmd/<service>            one main per service
@@ -149,7 +160,8 @@ images, start the cluster, load, deploy, port-forward, and open Jaeger.
     proto/<service>/v1       protobuf definitions
     migrations/<service>     SQL migrations, golang-migrate layout
     spec/                    TLA+ models and the rule table
-    deploy/                  Containerfile, kustomize, minikube steps
+    deploy/                  Containerfile, kustomize (minikube and gke overlays),
+                             Terraform for GCP
     .github/workflows/ci.yml the gate: format, vet, staticcheck, govulncheck,
                              tests, manifests, container builds, TLC
 
@@ -167,6 +179,7 @@ images, start the cluster, load, deploy, port-forward, and open Jaeger.
 | `proto/gen` | lint and regenerate gRPC code |
 | `k8s/validate` | render and validate the manifests, no cluster needed |
 | `containers/build`, `minikube/*` | local cluster |
+| `tf/*`, `gke/*` | the GCP environment |
 
 ## Design rules in one place
 
