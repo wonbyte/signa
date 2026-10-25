@@ -9,10 +9,10 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/wonbyte/signa/internal/claims"
+	"github.com/wonbyte/signa/internal/dbtx"
 	"github.com/wonbyte/signa/internal/idempotency"
 	"github.com/wonbyte/signa/internal/outbox"
 )
@@ -89,27 +89,11 @@ ON CONFLICT (claim_id) DO UPDATE
        updated_at    = now(),
        last_event_id = EXCLUDED.last_event_id`
 
-// DBTX is the read and write surface shared by *pgxpool.Pool, *pgx.Conn and
-// pgx.Tx. Read-only helpers take a DBTX, so the same code runs against a pool
-// outside a transaction or against a transaction inside one. The method set
-// and signatures match the pgx types exactly, so the compile-time assertions
-// below fail the build if they drift.
-type DBTX interface {
-	// Exec runs a statement that returns no rows and reports the command tag.
-	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
-	// Query runs a statement that returns rows. The caller must close the rows.
-	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
-	// QueryRow runs a statement that returns at most one row.
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
-}
-
-// Each of these types must satisfy DBTX. The blank assignments are checked at
-// compile time and cost nothing at run time.
-var (
-	_ DBTX = (*pgxpool.Pool)(nil)
-	_ DBTX = (*pgx.Conn)(nil)
-	_ DBTX = pgx.Tx(nil)
-)
+// DBTX is the pgx surface shared by *pgxpool.Pool, *pgx.Conn and pgx.Tx, so
+// one helper serves a pool or a transaction. It is an alias of dbtx.DBTX, the
+// single definition, kept under this name so callers of this package do not
+// change.
+type DBTX = dbtx.DBTX
 
 // Service runs the remittance operations against one pgxpool.Pool.
 //
@@ -140,6 +124,10 @@ func NewService(pool *pgxpool.Pool, keyTTL time.Duration) *Service {
 // A refused call returns a Result with Rejected set and a nil error. The refusal
 // is stored under idemKey like an accepted call, so a retry gets the same answer
 // (design fact 2). A refusal writes no line and publishes no event.
+//
+// The exception is not_found: it is returned but NOT stored, and the key is
+// released. The claim table is a projection of claims events that may lag, so a
+// retry with the same key after the projection lands must be decided again.
 //
 // An accepted call publishes one remittance.settlement.recorded event in the same
 // transaction as the line (S5). idemKey is also the txn id of the line.
@@ -177,7 +165,17 @@ func (s *Service) recordWork(ctx context.Context, tx pgx.Tx, idemKey string, id 
 	err := lockClaim(ctx, tx, id)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
-			return Result{Rejected: true, Reason: reasonNotFound}, nil, nil
+			// not_found is the one refusal that is NOT stored under the key
+			// (S1, design fact 2). remit_claims is an eventually consistent
+			// projection of the claims.claim.paid event (design fact 9), so a
+			// missing row usually means "the event has not been consumed yet",
+			// not "this claim will never exist". Storing the refusal would make
+			// every retry with the same key replay not_found forever, even after
+			// the projection lands. Every other refusal (claim_reversed,
+			// over_billed) depends on state that only moves one way, so it stays
+			// stored. errTransientRefusal makes runOperation return this Result
+			// and roll back, which removes the key claim as well.
+			return Result{Rejected: true, Reason: reasonNotFound}, nil, errTransientRefusal
 		}
 		return Result{}, nil, fmt.Errorf("remittance.Service.RecordRemittance: lock claim: %w", err)
 	}
@@ -310,65 +308,37 @@ func GetSettlement(ctx context.Context, db DBTX, id ClaimID) (*Settlement, error
 //
 // work returns the Result and, when the call changed the claim, the event to
 // publish. A nil event means nothing was changed, so nothing is published.
+//
+// work may return errTransientRefusal together with a Result. runOperation then
+// returns that Result to the caller with a nil error but rolls the transaction
+// back without storing anything, so the key claim is released and a retry with
+// the same key is decided again. This is for a refusal that depends on state
+// that is expected to change soon (see recordWork for not_found).
 func (s *Service) runOperation(ctx context.Context, idemKey string, hash []byte, work func(tx pgx.Tx) (Result, *pendingEvent, error)) (Result, error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return Result{}, fmt.Errorf("remittance.Service: begin: %w", err)
-	}
-	// Rollback is deferred on every path. After a successful Commit it returns
-	// ErrTxClosed, which is ignored, so the defer is always safe.
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	// Claim the key first (S1). The claim is in the same transaction as the work,
-	// so if the work fails and rolls back, the claim goes too.
-	outcome, err := idempotency.Claim(ctx, tx, idemKey, hash, s.keyTTL)
-	if err != nil {
-		return Result{}, fmt.Errorf("remittance.Service: claim: %w", err)
-	}
-	if outcome != nil {
-		// The key already finished. Return the stored Result and do no work. This
-		// is what makes a retry return the same answer (S1), including a stored
-		// rejection (design fact 2).
-		return decodeResult(outcome.Response)
-	}
-
-	// The key is ours. Do the work inside this transaction.
-	res, ev, err := work(tx)
-	if err != nil {
-		return Result{}, err
-	}
-
-	// A change gets its outbox event in the same transaction (design fact 3). A
-	// refusal changed nothing, so it has no event. A replayed key publishes nothing
-	// either: the event was written when the key first ran.
-	if ev != nil {
-		if err := enqueueSettlementEvent(ctx, tx, ev.topic, ev.ev); err != nil {
-			return Result{}, fmt.Errorf("remittance.Service: %w", err)
+	// idempotency.Run is the shared shell: claim the key, run work, store the
+	// reply, commit, all in one transaction (S1, design facts 1 and 2). The
+	// part that is remittance's own is the event, enqueued in the same
+	// transaction (design fact 3), and the transient refusal: work returns
+	// errTransientRefusal, which is idempotency.ErrDoNotStore, and Run answers
+	// with the Result but stores nothing.
+	return idempotency.Run(ctx, s.pool, idemKey, hash, s.keyTTL, func(tx pgx.Tx) (Result, bool, error) {
+		res, ev, err := work(tx)
+		if err != nil {
+			return res, res.Rejected, err
 		}
-	}
-
-	// Store the Result under the key before commit (design fact 1). A rejection is
-	// stored with the rejected status, so the stored row says what happened. Both
-	// kinds of Result use the same JSON encoding, so replay reads them the same way.
-	body, err := json.Marshal(res)
-	if err != nil {
-		return Result{}, fmt.Errorf("remittance.Service: encode result: %w", err)
-	}
-	status := idempotency.StatusOK
-	if res.Rejected {
-		status = idempotency.StatusRejected
-	}
-	if err := idempotency.Finish(ctx, tx, idemKey, idempotency.Outcome{Status: status, Response: body}); err != nil {
-		return Result{}, fmt.Errorf("remittance.Service: finish key: %w", err)
-	}
-
-	// One commit makes the line, the event and the stored reply visible together.
-	// The deferred S10 trigger runs here too.
-	if err := tx.Commit(ctx); err != nil {
-		return Result{}, fmt.Errorf("remittance.Service: commit: %w", err)
-	}
-	return res, nil
+		if ev != nil {
+			if err := enqueueSettlementEvent(ctx, tx, ev.topic, ev.ev); err != nil {
+				return Result{}, false, fmt.Errorf("remittance.Service: %w", err)
+			}
+		}
+		return res, res.Rejected, nil
+	})
 }
+
+// errTransientRefusal is returned by a work function, together with a Result, to
+// say "tell the caller no, but do not remember it". See runOperation. It never
+// leaves the package.
+var errTransientRefusal = idempotency.ErrDoNotStore
 
 // pendingEvent is a settlement event that work has decided to publish. It is
 // kept apart from the Result so the transaction shell can enqueue it before the
@@ -409,18 +379,6 @@ func requestHash(op string, id []byte, amount int64) []byte {
 	return idempotency.HashRequest([]byte(op), id, amt[:])
 }
 
-// decodeResult turns the bytes stored under a finished key back into a Result. It
-// fails when the bytes are missing or are not valid JSON. Neither can happen for a
-// row this package wrote, so an error here means the row was changed outside the
-// code.
-func decodeResult(raw []byte) (Result, error) {
-	var res Result
-	if err := json.Unmarshal(raw, &res); err != nil {
-		return Result{}, fmt.Errorf("remittance: decode stored result: %w", err)
-	}
-	return res, nil
-}
-
 // ApplyClaimEvent applies one claims event to the remittance claim table. It is
 // the projection of design fact 9: an event carries the full claim state, so
 // events may arrive out of order or twice, and the projection still converges.
@@ -445,49 +403,104 @@ func decodeResult(raw []byte) (Result, error) {
 // only changes the status; the adjust job then takes back what was settled (S10b).
 //
 // It returns an error for a payload that is not a valid ClaimEvent or whose ids
-// or dates do not parse. The consumer then rolls back and Naks the message, so
-// no inbox row is written for it.
+// or dates do not parse (see ParseClaimEvent). The consumer validates before it
+// opens the transaction, so for it this check never fails; the check stays here
+// so a direct caller cannot write an invalid row.
 func ApplyClaimEvent(ctx context.Context, tx pgx.Tx, eventID string, topic string, payload []byte) error {
+	p, err := ParseClaimEvent(eventID, topic, payload)
+	if err != nil {
+		return err
+	}
+	return p.apply(ctx, tx)
+}
+
+// ClaimProjection is a validated claims event, ready to be written. It is built
+// only by ParseClaimEvent, which is a pure function of the message bytes, so the
+// consumer can tell a payload that can never apply from a database failure
+// before it opens a transaction. A nil *ClaimProjection means "nothing to write".
+type ClaimProjection struct {
+	// sql is the upsert for the event's topic.
+	sql string
+	// claimID, memberID, serviceDate and planPaid are the columns written.
+	claimID     ClaimID
+	memberID    string
+	serviceDate time.Time
+	planPaid    int64
+	// eventID is the event's uuid, stored as last_event_id.
+	eventID [16]byte
+}
+
+// ParseClaimEvent decodes and validates one claims event without touching the
+// database. It returns (nil, nil) for a topic that owes nothing (rejected or
+// unknown), and an error when the bytes can never be applied: bad JSON, a claim
+// id that is not a uuid, a date that is not YYYY-MM-DD, an empty member, a status
+// that does not match the topic, or a negative amount. The same bytes always give
+// the same answer, so such an error is permanent (poison); a redelivery would fail
+// the same way. S6 only requires events that can be applied to be applied, so the
+// consumer drops exactly these.
+func ParseClaimEvent(eventID string, topic string, payload []byte) (*ClaimProjection, error) {
 	// Decide by topic before decoding. Rejected and unknown topics owe nothing, so
 	// their payload is not needed, and an unknown topic must not block the stream.
 	var sql string
+	var wantStatus claims.Status
 	switch topic {
 	case claims.TopicClaimPaid:
-		sql = insertPaidProjectionSQL
+		sql, wantStatus = insertPaidProjectionSQL, claims.StatusPaid
 	case claims.TopicClaimReversed:
-		sql = insertReversedProjectionSQL
+		sql, wantStatus = insertReversedProjectionSQL, claims.StatusReversed
 	default:
 		// claims.claim.rejected owes nothing, and an unknown topic has no effect we
 		// know about. Both return nil so the inbox row commits and the message is
 		// acked instead of redelivered forever.
-		return nil
+		return nil, nil
 	}
 
 	// Decode the full claim state. The struct is the one the claims service
 	// publishes, so a field rename there is a compile error here.
 	var ev claims.ClaimEvent
 	if err := json.Unmarshal(payload, &ev); err != nil {
-		return fmt.Errorf("remittance.ApplyClaimEvent: decode payload of event %s: %w", eventID, err)
+		return nil, fmt.Errorf("remittance.ParseClaimEvent: decode payload of event %s: %w", eventID, err)
 	}
 	claimID, err := ParseClaimID(ev.ClaimID)
 	if err != nil {
-		return fmt.Errorf("remittance.ApplyClaimEvent: event %s: claim id: %w", eventID, err)
+		return nil, fmt.Errorf("remittance.ParseClaimEvent: event %s: claim id: %w", eventID, err)
 	}
 	// The event carries the date as YYYY-MM-DD, the form the claims service writes
 	// (time.DateOnly). A different form is an error, not a guess.
 	serviceDate, err := time.Parse(time.DateOnly, ev.ServiceDate)
 	if err != nil {
-		return fmt.Errorf("remittance.ApplyClaimEvent: event %s: service date: %w", eventID, err)
+		return nil, fmt.Errorf("remittance.ParseClaimEvent: event %s: service date: %w", eventID, err)
 	}
 	eid, err := parseUUID(eventID)
 	if err != nil {
-		return fmt.Errorf("remittance.ApplyClaimEvent: event id %q: %w", eventID, err)
+		return nil, fmt.Errorf("remittance.ParseClaimEvent: event id %q: %w", eventID, err)
+	}
+	if ev.MemberID == "" {
+		return nil, fmt.Errorf("remittance.ParseClaimEvent: event %s: member id is empty", eventID)
+	}
+	if ev.Status != wantStatus {
+		return nil, fmt.Errorf("remittance.ParseClaimEvent: event %s: status %q does not match topic %s", eventID, ev.Status, topic)
+	}
+	// S10 needs billed >= 0 (a CHECK on remit_claims). A negative share would be a
+	// permanent database error, so refuse it here as poison instead.
+	if ev.PlanPaid < 0 {
+		return nil, fmt.Errorf("remittance.ParseClaimEvent: event %s: negative plan_paid %d", eventID, ev.PlanPaid)
 	}
 
 	// billed_minor is the plan's share. For a reversed event the claims service has
 	// already zeroed it, so the same field is correct for both topics.
-	if _, err := tx.Exec(ctx, sql, [16]byte(claimID), ev.MemberID, serviceDate, ev.PlanPaid, eid); err != nil {
-		return fmt.Errorf("remittance.ApplyClaimEvent: project event %s on %s: %w", eventID, topic, err)
+	return &ClaimProjection{sql: sql, claimID: claimID, memberID: ev.MemberID,
+		serviceDate: serviceDate, planPaid: ev.PlanPaid, eventID: [16]byte(eid)}, nil
+}
+
+// apply writes the projection row in tx. A nil receiver writes nothing. An error
+// here comes from the database, so it is transient from the consumer's view.
+func (p *ClaimProjection) apply(ctx context.Context, tx pgx.Tx) error {
+	if p == nil {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, p.sql, [16]byte(p.claimID), p.memberID, p.serviceDate, p.planPaid, p.eventID); err != nil {
+		return fmt.Errorf("remittance.ClaimProjection.apply: project claim %s: %w", p.claimID, err)
 	}
 	return nil
 }

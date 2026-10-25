@@ -64,10 +64,10 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      # Same kustomize as CI, so the render here is the one k8s/validate checked.
+      # Same pinned kustomize as CI, so the render here is the one k8s/validate checked.
       - name: Install kustomize
         run: |
-          go install sigs.k8s.io/kustomize/kustomize/v5@latest
+          go install sigs.k8s.io/kustomize/kustomize/v5@v5.8.3
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
       - name: Configure docker for Artifact Registry

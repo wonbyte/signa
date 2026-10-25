@@ -29,6 +29,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/wonbyte/signa/internal/claims"
+	liveness "github.com/wonbyte/signa/internal/health"
 	"github.com/wonbyte/signa/internal/idempotency"
 	"github.com/wonbyte/signa/internal/outbox"
 	claimsv1 "github.com/wonbyte/signa/internal/pb/claims/v1"
@@ -43,6 +44,10 @@ const dsnEnv = "CLAIMS_DB_DSN"
 // pingTimeout bounds the startup database check. A database that does not
 // answer in this time is treated as unreachable and the process exits.
 const pingTimeout = 5 * time.Second
+
+// livenessCheckEvery is how often the loop heartbeats are checked and the
+// gRPC liveness status is updated. The kubelet probe period is about the same.
+const livenessCheckEvery = 5 * time.Second
 
 // stopTimeout bounds the graceful stop. After it, in-flight RPCs are cut off
 // with Stop so the process cannot hang on a stuck client.
@@ -285,8 +290,15 @@ func run(ctx context.Context, cfg config, logger *slog.Logger) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	// One heartbeat per background loop (internal/health). The limits cover the
+	// loop interval plus the longest pass.
+	monitor := liveness.NewMonitor()
+	sweeperBeat := monitor.Register("key-sweeper", liveness.MaxAge(cfg.keySweepInterval, pingTimeout))
+	publisherBeat := monitor.Register("outbox-publisher", liveness.MaxAge(cfg.publishInterval, pingTimeout))
+
 	svc := claims.NewService(pool, cfg.keyTTL)
-	publisher := outbox.NewPublisher(pool, outbox.NewJetStreamSink(js), cfg.publishBatch, logger)
+	publisher := outbox.NewPublisher(pool, outbox.NewJetStreamSink(js), cfg.publishBatch, logger).
+		WithHeartbeat(publisherBeat)
 
 	gs := grpc.NewServer(telemetry.ServerOptions()...)
 	claimsv1.RegisterClaimsServiceServer(gs, claims.NewServer(svc, pool))
@@ -299,6 +311,16 @@ func run(ctx context.Context, cfg config, logger *slog.Logger) error {
 	healthpb.RegisterHealthServer(gs, hs)
 	hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
 	hs.SetServingStatus(claimsv1.ClaimsService_ServiceDesc.ServiceName, healthpb.HealthCheckResponse_SERVING)
+	// Liveness: the kubelet liveness probe asks for liveness.LivenessService,
+	// which WatchGRPC keeps NOT_SERVING while any loop heartbeat is stale
+	// (internal/health). The readiness probe keeps asking for "".
+	go monitor.WatchGRPC(runCtx, hs, livenessCheckEvery, func(err error) {
+		if err != nil {
+			logger.Error("claims: not live, the liveness probe will restart the pod", "error", err)
+		} else {
+			logger.Info("claims: live again")
+		}
+	})
 
 	// Reflection lets grpcurl and similar tools list the services. It is cheap
 	// and read-only, so it stays on in every environment.
@@ -324,7 +346,7 @@ func run(ctx context.Context, cfg config, logger *slog.Logger) error {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		if err := runKeySweeper(runCtx, pool, cfg.keySweepInterval, logger); err != nil && !errors.Is(err, context.Canceled) {
+		if err := idempotency.RunSweeper(runCtx, pool, cfg.keySweepInterval, logger, sweeperBeat); err != nil && !errors.Is(err, context.Canceled) {
 			logger.Error("claims: key sweeper stopped", "error", err)
 		}
 	}()
@@ -381,77 +403,4 @@ func run(ctx context.Context, cfg config, logger *slog.Logger) error {
 	}
 	logger.Info("claims: stopped cleanly")
 	return nil
-}
-
-// runKeySweeper runs sweepKeysOnce right away and then once per interval until
-// ctx is done. It is the claims counterpart of the payments sweeper loop, with
-// only the idempotency key step, because claims has no holds to expire. It
-// returns ctx.Err() when ctx ends, and an error only for a bad interval.
-//
-// A failed pass is logged inside sweepKeysOnce and the loop goes on, so one
-// transient database error does not stop key cleanup for good.
-func runKeySweeper(ctx context.Context, pool *pgxpool.Pool, interval time.Duration, logger *slog.Logger) error {
-	if interval <= 0 {
-		return fmt.Errorf("claims.runKeySweeper: interval must be positive, got %s", interval)
-	}
-
-	// A ticker fires at a fixed rate. A slow pass does not make the next pass
-	// start late in a burst; the ticker drops the missed tick.
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		// Check before the pass so a context that is already done does not start
-		// new work.
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		sweepKeysOnce(ctx, pool, logger)
-
-		// Wait for the next tick or for shutdown. Either way the loop top checks
-		// ctx again.
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-		}
-	}
-}
-
-// sweepKeysOnce runs one key sweep pass. It reads the Postgres clock, then
-// deletes finished idempotency keys whose expires_at is before that time. The
-// clock comes from Postgres, not from Go, so the delete boundary uses the same
-// clock as the expires_at values that the claim wrote (design fact 7).
-//
-// Errors are logged, not returned, because the loop keeps going. An error
-// caused by a cancelled ctx is not logged, so a normal shutdown stays quiet.
-func sweepKeysOnce(ctx context.Context, pool *pgxpool.Pool, logger *slog.Logger) {
-	now, err := dbNow(ctx, pool)
-	if err != nil {
-		if ctx.Err() == nil {
-			logger.ErrorContext(ctx, "claims: read database clock failed", "error", err)
-		}
-		return
-	}
-	deleted, err := idempotency.DeleteExpired(ctx, pool, now)
-	if err != nil {
-		if ctx.Err() == nil {
-			logger.ErrorContext(ctx, "claims: delete expired idempotency keys failed", "error", err)
-		}
-		return
-	}
-	if deleted > 0 {
-		logger.InfoContext(ctx, "claims: deleted idempotency keys", "count", deleted)
-	}
-}
-
-// dbNow reads the current time from Postgres with SELECT now(). It uses the
-// database clock so that the sweep and the expires_at values agree (design fact
-// 7). The db argument is any pool or transaction that satisfies idempotency.DBTX.
-func dbNow(ctx context.Context, db idempotency.DBTX) (time.Time, error) {
-	var now time.Time
-	if err := db.QueryRow(ctx, "SELECT now()").Scan(&now); err != nil {
-		return time.Time{}, fmt.Errorf("claims.dbNow: %w", err)
-	}
-	return now, nil
 }

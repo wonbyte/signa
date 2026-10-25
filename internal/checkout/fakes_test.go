@@ -101,6 +101,25 @@ type keyedReplies struct {
 
 	// queues maps a method name to the scripted behaviours still to come.
 	queues map[string][]scripted
+
+	// gates maps a method name to gRPC codes returned by something IN FRONT
+	// of the service (an auth layer, a mesh, a rollout). A gate applies to the
+	// next call whether or not its key was already stored, because the
+	// request never reaches the replay store. Nil until pushGate is used.
+	gates map[string][]codes.Code
+}
+
+// pushGate makes the next calls of method fail with these codes, one per
+// call, before the replay store is consulted. It models an environment
+// refusal (for example Unauthenticated) that can hit a retry of a request
+// that already landed.
+func (k *keyedReplies) pushGate(method string, cs ...codes.Code) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.gates == nil {
+		k.gates = map[string][]codes.Code{}
+	}
+	k.gates[method] = append(k.gates[method], cs...)
 }
 
 // push appends scripted behaviours for method, in order.
@@ -161,6 +180,13 @@ func runKeyed[O outcome](ctx context.Context, k *keyedReplies, method, key strin
 	var zero O
 
 	k.mu.Lock()
+	if g := k.gates[method]; len(g) > 0 {
+		// The gate sits in front of the service: the request is refused
+		// before the replay store, and nothing is stored or consumed.
+		k.gates[method] = g[1:]
+		k.mu.Unlock()
+		return zero, status.Error(g[0], "fake: refused in front of the service")
+	}
 	if rec, ok := k.replies[key]; ok {
 		// Replay: the first reply under this key is the reply, forever (S1).
 		k.mu.Unlock()

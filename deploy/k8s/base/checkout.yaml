@@ -154,6 +154,19 @@ spec:
               port: http
             initialDelaySeconds: 2
             periodSeconds: 5
+          livenessProbe:
+            # GET /livez fails when a background loop (saga runner, outbox
+            # publisher) has not finished a pass within its limit
+            # (internal/health). The liveness rules S6 and S7 assume those
+            # loops keep running, so a wedged loop must restart the pod. It is
+            # kept apart from /healthz, so a slow start never kills the pod;
+            # the limits are minutes, so failureThreshold adds little.
+            httpGet:
+              path: /livez
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            failureThreshold: 3
           resources:
             requests:
               cpu: 50m

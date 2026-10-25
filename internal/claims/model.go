@@ -7,7 +7,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/wonbyte/signa/internal/dbtx"
 )
 
 // This file holds the types and read helpers of the claims service: the claim
@@ -161,20 +162,11 @@ type BillRequest struct {
 	IngredientCost int64
 }
 
-// DBTX is the read and write surface shared by *pgxpool.Pool, *pgx.Conn and
-// pgx.Tx. Read-only helpers take a DBTX, so the same code runs against a pool
-// outside a transaction or against a transaction inside one.
-//
-// It is the same interface as internal/payments/ledger.go. It is declared here
-// rather than imported, so the claims package does not depend on payments.
-type DBTX interface {
-	// Exec runs a statement that returns no rows and reports the command tag.
-	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
-	// Query runs a statement that returns rows. The caller must close the rows.
-	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
-	// QueryRow runs a statement that returns at most one row.
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
-}
+// DBTX is the pgx surface shared by *pgxpool.Pool, *pgx.Conn and pgx.Tx, so
+// one helper serves a pool or a transaction. It is an alias of dbtx.DBTX, the
+// single definition, kept under this name so callers of this package do not
+// change.
+type DBTX = dbtx.DBTX
 
 // selectClaimColumns lists the columns read for a Claim, in the order scanClaim
 // expects them. Every claim read uses this list, so the column order is kept in

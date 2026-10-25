@@ -45,10 +45,14 @@ configMapGenerator:
       - ../../../migrations/payments/000001_create_payments_schema.down.sql
       - ../../../migrations/payments/000002_create_outbox.up.sql
       - ../../../migrations/payments/000002_create_outbox.down.sql
+      - ../../../migrations/payments/000003_expire_any_remaining_hold.up.sql
+      - ../../../migrations/payments/000003_expire_any_remaining_hold.down.sql
   - name: migrations-claims
     files:
       - ../../../migrations/claims/000001_create_claims_schema.up.sql
       - ../../../migrations/claims/000001_create_claims_schema.down.sql
+      - ../../../migrations/claims/000002_claims_bill_key_unique.up.sql
+      - ../../../migrations/claims/000002_claims_bill_key_unique.down.sql
   - name: migrations-remittance
     files:
       - ../../../migrations/remittance/000001_create_remittance_schema.up.sql

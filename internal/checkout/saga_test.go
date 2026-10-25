@@ -685,8 +685,10 @@ func TestSagaTransportBackoff(t *testing.T) {
 	if final.State != StateDone {
 		t.Fatalf("state = %s, want done", final.State)
 	}
-	if final.Attempts != 2 {
-		t.Fatalf("attempts = %d, want 2 (two unknown outcomes)", final.Attempts)
+	// Attempts counts unknown outcomes of the current step only, so it went
+	// back to zero when the bill was finally decided.
+	if final.Attempts != 0 {
+		t.Fatalf("attempts = %d, want 0 after the step was decided", final.Attempts)
 	}
 	h.assertCalls([]string{
 		want("Bill", co, keyBill),
@@ -980,27 +982,233 @@ func TestSagaPermanentErrorFailsStep(t *testing.T) {
 	assertS8(t, final, h.pay, h.claims)
 }
 
-// TestIsPermanent is the table for the error classification.
-func TestIsPermanent(t *testing.T) {
+// TestKnownNotRun is the table for the error classification: which errors
+// prove that a forward call did nothing, given how many earlier tries of the
+// same call ended with an unknown outcome.
+func TestKnownNotRun(t *testing.T) {
 	cases := []struct {
-		name string
-		err  error
-		want bool
+		name         string
+		err          error
+		priorUnknown int
+		want         bool
+		wantPin      bool
 	}{
-		{"invalid argument", status.Error(codes.InvalidArgument, "x"), true},
-		{"failed precondition", status.Error(codes.FailedPrecondition, "x"), true},
-		{"unimplemented", status.Error(codes.Unimplemented, "x"), true},
-		{"unavailable", status.Error(codes.Unavailable, "x"), false},
-		{"deadline", status.Error(codes.DeadlineExceeded, "x"), false},
-		{"internal", status.Error(codes.Internal, "x"), false},
-		{"plain error", errors.New("x"), false},
-		{"context canceled", context.Canceled, false},
+		{"invalid argument, first try", status.Error(codes.InvalidArgument, "x"), 0, true, true},
+		{"invalid argument after an unknown outcome", status.Error(codes.InvalidArgument, "x"), 3, true, true},
+		{"out of range", status.Error(codes.OutOfRange, "x"), 1, true, true},
+		{"unauthenticated, first try", status.Error(codes.Unauthenticated, "x"), 0, true, false},
+		{"unauthenticated after an unknown outcome", status.Error(codes.Unauthenticated, "x"), 1, false, false},
+		{"permission denied after an unknown outcome", status.Error(codes.PermissionDenied, "x"), 2, false, false},
+		{"unimplemented, first try", status.Error(codes.Unimplemented, "x"), 0, true, false},
+		{"failed precondition after an unknown outcome", status.Error(codes.FailedPrecondition, "x"), 1, false, false},
+		{"unavailable", status.Error(codes.Unavailable, "x"), 0, false, false},
+		{"deadline", status.Error(codes.DeadlineExceeded, "x"), 0, false, false},
+		{"internal", status.Error(codes.Internal, "x"), 0, false, false},
+		{"plain error", errors.New("x"), 0, false, false},
+		{"context canceled", context.Canceled, 0, false, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := isPermanent(c.err); got != c.want {
-				t.Fatalf("isPermanent = %v, want %v", got, c.want)
+			if got := knownNotRun(c.err, c.priorUnknown); got != c.want {
+				t.Fatalf("knownNotRun = %v, want %v", got, c.want)
+			}
+			if got := pinRefused(c.err); got != c.wantPin {
+				t.Fatalf("pinRefused = %v, want %v", got, c.wantPin)
 			}
 		})
+	}
+}
+
+// TestSagaEnvRefusalAfterLostReply is the regression test for the review
+// finding: the capture lands but its reply is lost, and the retry is refused
+// by the environment (Unauthenticated from an auth layer in front of
+// payments). The refusal says nothing about the first try, so the step must
+// stay pending and be retried, and the saga must end done with exactly one
+// capture. The old code marked the step failed, skipped it in compensation,
+// and ended "compensated" with the copay still captured (S8 broken).
+func TestSagaEnvRefusalAfterLostReply(t *testing.T) {
+	h := newHarness(t)
+	h.pay.push("Capture", lostReply())
+	co := h.create("key-env-after-lost", time.Hour)
+
+	h.advance(co.ID) // bill
+	h.advance(co.ID) // authorize
+	got := h.advance(co.ID)
+	if got.CaptureStep != StepPending || got.Attempts != 1 || got.State != StateRunning {
+		t.Fatalf("after lost reply: capture %s attempts %d state %s, want pending/1/running",
+			got.CaptureStep, got.Attempts, got.State)
+	}
+	// Only the retry meets the broken environment.
+	h.pay.pushGate("Capture", codes.Unauthenticated)
+	got = h.advance(co.ID)
+	if got.CaptureStep != StepPending || got.Attempts != 2 || got.State != StateRunning {
+		t.Fatalf("after env refusal: capture %s attempts %d state %s, want pending/2/running",
+			got.CaptureStep, got.Attempts, got.State)
+	}
+
+	final := h.finish(co.ID)
+	if final.State != StateDone {
+		t.Fatalf("state = %s, want done", final.State)
+	}
+	if n := h.pay.executedCount("Capture"); n != 1 {
+		t.Fatalf("capture executed %d times, want 1", n)
+	}
+	if n := h.pay.executedCount("Refund"); n != 0 {
+		t.Fatalf("refund executed %d times, want 0", n)
+	}
+	assertS8(t, final, h.pay, h.claims)
+}
+
+// TestSagaEnvRefusalAfterLostReplyTimesOut covers the same fault when the
+// environment stays broken until the deadline: compensation pins the pending
+// capture, learns it landed, and refunds it. The saga ends compensated with
+// nothing captured (S8).
+func TestSagaEnvRefusalAfterLostReplyTimesOut(t *testing.T) {
+	h := newHarness(t)
+	h.pay.push("Capture", lostReply())
+	co := h.create("key-env-timeout", time.Hour)
+
+	h.advance(co.ID) // bill
+	h.advance(co.ID) // authorize
+	h.advance(co.ID) // capture lands, reply lost
+	h.pay.pushGate("Capture", codes.Unauthenticated)
+	if got := h.advance(co.ID); got.CaptureStep != StepPending { // retry refused by the environment
+		t.Fatalf("after env refusal: capture %s, want pending", got.CaptureStep)
+	}
+	h.expireDeadline(co.ID)
+
+	final := h.finish(co.ID)
+	if final.State != StateCompensated {
+		t.Fatalf("state = %s, want compensated", final.State)
+	}
+	if n := h.pay.executedCount("Refund"); n != 1 {
+		t.Fatalf("refund executed %d times, want 1: the landed capture must be refunded", n)
+	}
+	assertS8(t, final, h.pay, h.claims)
+}
+
+// TestSagaEnvRefusalFirstTryFailsStep: an environment refusal on the FIRST
+// try of a call proves nothing ran, so the step fails at once and the saga
+// compensates without waiting for the deadline.
+func TestSagaEnvRefusalFirstTryFailsStep(t *testing.T) {
+	h := newHarness(t)
+	h.pay.pushGate("Authorize", codes.PermissionDenied)
+	co := h.create("key-env-first", time.Hour)
+
+	final := h.finish(co.ID)
+	if final.State != StateCompensated {
+		t.Fatalf("state = %s, want compensated", final.State)
+	}
+	if final.FailureReason == nil || *final.FailureReason != "authorize_error:PermissionDenied" {
+		t.Fatalf("failure reason = %v, want authorize_error:PermissionDenied", final.FailureReason)
+	}
+	assertS8(t, final, h.pay, h.claims)
+}
+
+// TestSagaPinRefusedIsUndone: a pending step whose pin is refused by request
+// validation never ran, so compensation undoes it with no further call
+// instead of retrying the bad request forever (S7).
+func TestSagaPinRefusedIsUndone(t *testing.T) {
+	h := newHarness(t)
+	h.pay.push("Capture", hang(), permanent())
+	co := h.create("key-pin-refused", time.Hour)
+
+	h.advance(co.ID) // bill
+	h.advance(co.ID) // authorize
+	got := h.advance(co.ID)
+	if got.CaptureStep != StepPending {
+		t.Fatalf("after hung capture: capture %s, want pending", got.CaptureStep)
+	}
+	h.expireDeadline(co.ID)
+
+	final := h.finish(co.ID)
+	if final.State != StateCompensated {
+		t.Fatalf("state = %s, want compensated", final.State)
+	}
+	if n := h.pay.executedCount("Refund"); n != 0 {
+		t.Fatalf("refund executed %d times, want 0: the capture never ran", n)
+	}
+	assertS8(t, final, h.pay, h.claims)
+}
+
+// TestAdvanceUntilBlocked checks that a kick runs every step it can at once:
+// a clean saga ends done in one call, and a saga whose call has an unknown
+// outcome stops there and leaves the retry to the runner.
+func TestAdvanceUntilBlocked(t *testing.T) {
+	t.Run("clean saga ends in one call", func(t *testing.T) {
+		h := newHarness(t)
+		co := h.create("key-until-done", time.Hour)
+		got, err := h.runner.AdvanceUntilBlocked(context.Background(), co.ID, 8)
+		if err != nil {
+			t.Fatalf("AdvanceUntilBlocked: %v", err)
+		}
+		if got.State != StateDone {
+			t.Fatalf("state = %s, want done", got.State)
+		}
+		assertS8(t, got, h.pay, h.claims)
+	})
+	t.Run("unknown outcome stops the kick", func(t *testing.T) {
+		h := newHarness(t)
+		h.pay.push("Authorize", unavailable())
+		co := h.create("key-until-blocked", time.Hour)
+		got, err := h.runner.AdvanceUntilBlocked(context.Background(), co.ID, 8)
+		if err != nil {
+			t.Fatalf("AdvanceUntilBlocked: %v", err)
+		}
+		if got.State != StateRunning || got.BillStep != StepDone || got.AuthorizeStep != StepPending || got.Attempts != 1 {
+			t.Fatalf("got state %s bill %s authorize %s attempts %d, want running/done/pending/1",
+				got.State, got.BillStep, got.AuthorizeStep, got.Attempts)
+		}
+		h.assertCalls([]string{want("Bill", co, keyBill), want("Authorize", co, keyAuthorize)})
+	})
+	t.Run("max steps bounds the kick", func(t *testing.T) {
+		h := newHarness(t)
+		co := h.create("key-until-max", time.Hour)
+		got, err := h.runner.AdvanceUntilBlocked(context.Background(), co.ID, 1)
+		if err != nil {
+			t.Fatalf("AdvanceUntilBlocked: %v", err)
+		}
+		if got.BillStep != StepDone || got.AuthorizeStep != StepPending {
+			t.Fatalf("got bill %s authorize %s, want done/pending after one step", got.BillStep, got.AuthorizeStep)
+		}
+	})
+}
+
+// TestRunOnceParallel checks that one slow downstream service does not
+// serialize the batch: four sagas whose bill call hangs for the whole call
+// timeout finish one pass in about one timeout, not four.
+func TestRunOnceParallel(t *testing.T) {
+	h := newHarness(t)
+	const callTimeout = 300 * time.Millisecond
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	runner := NewRunner(h.pool, Clients{Payments: h.pay, Claims: h.claims}, 10, callTimeout, logger).WithParallel(4)
+	h.claims.push("Bill", hang(), hang(), hang(), hang())
+	for i := 0; i < 4; i++ {
+		h.create(fmt.Sprintf("key-parallel-%d", i), time.Hour)
+	}
+
+	start := time.Now()
+	touched, err := runner.RunOnce(context.Background())
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if touched != 4 {
+		t.Fatalf("touched = %d, want 4", touched)
+	}
+	// One after another it would take at least 4 * callTimeout.
+	if elapsed >= 3*callTimeout {
+		t.Fatalf("RunOnce took %s, want well under %s: the sagas ran one after another", elapsed, 4*callTimeout)
+	}
+}
+
+// TestWithParallelClamps checks the lower bound of WithParallel.
+func TestWithParallelClamps(t *testing.T) {
+	r := NewRunner(nil, Clients{}, 1, time.Second, nil)
+	if r.parallel != defaultParallel {
+		t.Fatalf("default parallel = %d, want %d", r.parallel, defaultParallel)
+	}
+	if got := r.WithParallel(0).parallel; got != 1 {
+		t.Fatalf("WithParallel(0) = %d, want 1", got)
 	}
 }

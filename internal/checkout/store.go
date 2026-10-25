@@ -10,26 +10,18 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/wonbyte/signa/internal/dbtx"
 	"github.com/wonbyte/signa/internal/idempotency"
 	"github.com/wonbyte/signa/internal/outbox"
 )
 
-// DBTX is the subset of pgx operations that the read helpers need. Both
-// *pgxpool.Pool and pgx.Tx satisfy it, so one helper serves the locked path
-// (inside a transaction) and the plain read path (on the pool).
-type DBTX interface {
-	// Exec runs a statement that returns no rows and reports its command tag.
-	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
-
-	// Query runs a statement that returns rows. The caller must close them.
-	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
-
-	// QueryRow runs a statement that returns at most one row.
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
-}
+// DBTX is the pgx surface shared by *pgxpool.Pool, *pgx.Conn and pgx.Tx, so
+// one helper serves a pool or a transaction. It is an alias of dbtx.DBTX, the
+// single definition, kept under this name so callers of this package do not
+// change.
+type DBTX = dbtx.DBTX
 
 // Store reads and creates checkouts. It holds only the pool; every write runs
 // in its own transaction together with its outbox event (design fact 3).

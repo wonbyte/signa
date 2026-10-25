@@ -2,12 +2,14 @@ package checkout
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -330,5 +332,47 @@ func TestHTTPHealthz(t *testing.T) {
 	}
 	if string(raw) != "ok" {
 		t.Fatalf("body = %q, want %q", raw, "ok")
+	}
+}
+
+// TestHandlerWaitKicks checks the shutdown contract of the kicks: a kick runs
+// under the bound context, cancelling that context ends it, WaitKicks waits
+// for it, and no kick starts after WaitKicks.
+func TestHandlerWaitKicks(t *testing.T) {
+	started := make(chan struct{}, 2)
+	var mu sync.Mutex
+	finished := 0
+	kick := func(ctx context.Context, _ CheckoutID) {
+		started <- struct{}{}
+		<-ctx.Done() // a kick stuck in a downstream call until shutdown
+		mu.Lock()
+		finished++
+		mu.Unlock()
+	}
+	h := NewHandler(nil, kick, time.Hour, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ctx, cancel := context.WithCancel(context.Background())
+	h.BindKicks(ctx)
+
+	id, err := NewCheckoutID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.kickAsync(id)
+	<-started
+
+	cancel()
+	h.WaitKicks()
+	mu.Lock()
+	if finished != 1 {
+		t.Fatalf("finished kicks = %d, want 1 after WaitKicks", finished)
+	}
+	mu.Unlock()
+
+	// After WaitKicks a new kick is dropped; the runner picks the checkout up.
+	h.kickAsync(id)
+	select {
+	case <-started:
+		t.Fatal("a kick started after WaitKicks")
+	case <-time.After(50 * time.Millisecond):
 	}
 }

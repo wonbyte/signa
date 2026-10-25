@@ -1,6 +1,7 @@
 package payments
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
@@ -514,5 +515,79 @@ func TestServerInternalErrorHidesDetail(t *testing.T) {
 	wantCode(t, err, codes.Internal)
 	if msg := status.Convert(err).Message(); msg != "internal error" {
 		t.Fatalf("message = %q, want the generic %q", msg, "internal error")
+	}
+}
+
+// marshalDeterministic encodes m with deterministic field order, so two
+// equal messages give equal bytes and a byte comparison is meaningful.
+func marshalDeterministic(t *testing.T, m proto.Message) []byte {
+	t.Helper()
+	b, err := proto.MarshalOptions{Deterministic: true}.Marshal(m)
+	if err != nil {
+		t.Fatalf("marshal %T: %v", m, err)
+	}
+	return b
+}
+
+// TestServerReplayAfterLaterWrite checks S1 on the wire: a retried key gets
+// the FIRST reply byte for byte, even after later writes changed the
+// payment. Authorize with key K, capture and refund, then retry Authorize K
+// and Capture's key: each reply must equal its first reply (status
+// authorized and captured 0 for the Authorize), not the current payment.
+func TestServerReplayAfterLaterWrite(t *testing.T) {
+	pool := srvPool(t)
+	c := newTestClient(t, pool)
+
+	authReq := &paymentsv1.AuthorizeRequest{IdempotencyKey: "K", AmountMinor: 1000, TtlSeconds: 3600}
+	first, err := c.Authorize(rpcCtx(t), authReq)
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	id := first.GetOutcome().GetPayment().GetId()
+
+	capReq := &paymentsv1.CaptureRequest{IdempotencyKey: "K-cap", PaymentId: id, AmountMinor: 400}
+	firstCap, err := c.Capture(rpcCtx(t), capReq)
+	if err != nil {
+		t.Fatalf("Capture: %v", err)
+	}
+	if _, err := c.Refund(rpcCtx(t), &paymentsv1.RefundRequest{IdempotencyKey: "K-ref", PaymentId: id, AmountMinor: 100}); err != nil {
+		t.Fatalf("Refund: %v", err)
+	}
+
+	again, err := c.Authorize(rpcCtx(t), authReq)
+	if err != nil {
+		t.Fatalf("retry Authorize: %v", err)
+	}
+	if p := again.GetOutcome().GetPayment(); p.GetStatus() != paymentsv1.PaymentStatus_PAYMENT_STATUS_AUTHORIZED || p.GetCapturedMinor() != 0 {
+		t.Errorf("retried Authorize reply shows status %s captured %d, want the first reply (AUTHORIZED, 0)",
+			p.GetStatus(), p.GetCapturedMinor())
+	}
+	if !bytes.Equal(marshalDeterministic(t, first), marshalDeterministic(t, again)) {
+		t.Errorf("retried Authorize reply differs from the first:\nfirst %v\nretry %v", first, again)
+	}
+
+	capAgain, err := c.Capture(rpcCtx(t), capReq)
+	if err != nil {
+		t.Fatalf("retry Capture: %v", err)
+	}
+	if !bytes.Equal(marshalDeterministic(t, firstCap), marshalDeterministic(t, capAgain)) {
+		t.Errorf("retried Capture reply differs from the first:\nfirst %v\nretry %v", firstCap, capAgain)
+	}
+}
+
+// TestServerReservedKey checks that a key in the system txn namespace
+// ("expire:...") is refused as InvalidArgument and claims nothing, so it can
+// never collide with the sweeper's ledger txn id.
+func TestServerReservedKey(t *testing.T) {
+	pool := srvPool(t)
+	c := newTestClient(t, pool)
+	id := authorizeRPC(t, c, "ok-key", 1000)
+
+	_, err := c.Authorize(rpcCtx(t), &paymentsv1.AuthorizeRequest{IdempotencyKey: "expire:" + id, AmountMinor: 1, TtlSeconds: 60})
+	wantCode(t, err, codes.InvalidArgument)
+	_, err = c.Void(rpcCtx(t), &paymentsv1.VoidRequest{IdempotencyKey: "expire:" + id, PaymentId: id})
+	wantCode(t, err, codes.InvalidArgument)
+	if n := svcKeyRows(t, pool, "expire:"+id); n != 0 {
+		t.Errorf("idempotency rows for reserved key = %d, want 0", n)
 	}
 }

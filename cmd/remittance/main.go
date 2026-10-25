@@ -30,6 +30,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	liveness "github.com/wonbyte/signa/internal/health"
 	"github.com/wonbyte/signa/internal/idempotency"
 	"github.com/wonbyte/signa/internal/outbox"
 	remittancev1 "github.com/wonbyte/signa/internal/pb/remittance/v1"
@@ -57,6 +58,10 @@ const tracingFlushTimeout = 5 * time.Second
 // dependency that does not answer in this time is treated as unreachable and the
 // process exits.
 const pingTimeout = 5 * time.Second
+
+// livenessCheckEvery is how often the loop heartbeats are checked and the
+// gRPC liveness status is updated. The kubelet probe period is about the same.
+const livenessCheckEvery = 5 * time.Second
 
 // stopTimeout bounds the graceful stop. After it, in-flight RPCs are cut off
 // with Stop so the process cannot hang on a stuck client.
@@ -321,10 +326,21 @@ func run(ctx context.Context, cfg config, logger *slog.Logger) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	// One heartbeat per background loop (internal/health). The limits cover the
+	// loop interval plus the longest pass. The consumer beats once per fetch
+	// cycle, which ends after at most the fetch wait even on an idle stream.
+	monitor := liveness.NewMonitor()
+	sweeperBeat := monitor.Register("key-sweeper", liveness.MaxAge(cfg.keySweepInterval, pingTimeout))
+	publisherBeat := monitor.Register("outbox-publisher", liveness.MaxAge(cfg.publishInterval, pingTimeout))
+	consumerBeat := monitor.Register("claims-consumer", liveness.MaxAge(time.Second, pingTimeout))
+	adjusterBeat := monitor.Register("adjuster", liveness.MaxAge(cfg.adjustInterval, pingTimeout))
+
 	svc := remittance.NewService(pool, cfg.keyTTL)
-	publisher := outbox.NewPublisher(pool, outbox.NewJetStreamSink(js), cfg.publishBatch, logger)
-	consumer := remittance.NewConsumer(pool, js, cfg.claimsStream, cfg.consumerName, logger)
-	adjuster := remittance.NewAdjuster(pool, cfg.adjustBatch, logger)
+	publisher := outbox.NewPublisher(pool, outbox.NewJetStreamSink(js), cfg.publishBatch, logger).
+		WithHeartbeat(publisherBeat)
+	consumer := remittance.NewConsumer(pool, js, cfg.claimsStream, cfg.consumerName, logger).
+		WithHeartbeat(consumerBeat)
+	adjuster := remittance.NewAdjuster(pool, cfg.adjustBatch, logger).WithHeartbeat(adjusterBeat)
 
 	gs := grpc.NewServer(telemetry.ServerOptions()...)
 	remittancev1.RegisterRemittanceServiceServer(gs, remittance.NewServer(svc, pool))
@@ -337,6 +353,16 @@ func run(ctx context.Context, cfg config, logger *slog.Logger) error {
 	healthpb.RegisterHealthServer(gs, hs)
 	hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
 	hs.SetServingStatus(remittancev1.RemittanceService_ServiceDesc.ServiceName, healthpb.HealthCheckResponse_SERVING)
+	// Liveness: the kubelet liveness probe asks for liveness.LivenessService,
+	// which WatchGRPC keeps NOT_SERVING while any loop heartbeat is stale
+	// (internal/health). The readiness probe keeps asking for "".
+	go monitor.WatchGRPC(runCtx, hs, livenessCheckEvery, func(err error) {
+		if err != nil {
+			logger.Error("remittance: not live, the liveness probe will restart the pod", "error", err)
+		} else {
+			logger.Info("remittance: live again")
+		}
+	})
 
 	// Reflection lets grpcurl and similar tools list the services. It is cheap and
 	// read-only, so it stays on in every environment.
@@ -373,7 +399,9 @@ func run(ctx context.Context, cfg config, logger *slog.Logger) error {
 			loopErr <- fmt.Errorf("remittance: %s stopped: %w", name, err)
 		}
 	}
-	go loop("key sweeper", func() error { return runKeySweeper(runCtx, pool, cfg.keySweepInterval, logger) })
+	go loop("key sweeper", func() error {
+		return idempotency.RunSweeper(runCtx, pool, cfg.keySweepInterval, logger, sweeperBeat)
+	})
 	go loop("publisher", func() error { return publisher.Run(runCtx, cfg.publishInterval) })
 	go loop("consumer", func() error { return consumer.Run(runCtx, cfg.consumeBatch) })
 	go loop("adjuster", func() error { return adjuster.Run(runCtx, cfg.adjustInterval) })
@@ -425,77 +453,4 @@ func run(ctx context.Context, cfg config, logger *slog.Logger) error {
 	}
 	logger.Info("remittance: stopped cleanly")
 	return nil
-}
-
-// runKeySweeper runs sweepKeysOnce right away and then once per interval until
-// ctx is done. It is the remittance counterpart of the claims sweeper loop, with
-// only the idempotency key step. It returns ctx.Err() when ctx ends, and an error
-// only for a bad interval.
-//
-// A failed pass is logged inside sweepKeysOnce and the loop goes on, so one
-// transient database error does not stop key cleanup for good.
-func runKeySweeper(ctx context.Context, pool *pgxpool.Pool, interval time.Duration, logger *slog.Logger) error {
-	if interval <= 0 {
-		return fmt.Errorf("remittance.runKeySweeper: interval must be positive, got %s", interval)
-	}
-
-	// A ticker fires at a fixed rate. A slow pass does not make the next pass start
-	// late in a burst; the ticker drops the missed tick.
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		// Check before the pass so a context that is already done does not start new
-		// work.
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		sweepKeysOnce(ctx, pool, logger)
-
-		// Wait for the next tick or for shutdown. Either way the loop top checks ctx
-		// again.
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-		}
-	}
-}
-
-// sweepKeysOnce runs one key sweep pass. It reads the Postgres clock, then
-// deletes finished idempotency keys whose expires_at is before that time. The
-// clock comes from Postgres, not from Go, so the delete boundary uses the same
-// clock as the expires_at values that the service wrote (design fact 7).
-//
-// Errors are logged, not returned, because the loop keeps going. An error caused
-// by a cancelled ctx is not logged, so a normal shutdown stays quiet.
-func sweepKeysOnce(ctx context.Context, pool *pgxpool.Pool, logger *slog.Logger) {
-	now, err := dbNow(ctx, pool)
-	if err != nil {
-		if ctx.Err() == nil {
-			logger.ErrorContext(ctx, "remittance: read database clock failed", "error", err)
-		}
-		return
-	}
-	deleted, err := idempotency.DeleteExpired(ctx, pool, now)
-	if err != nil {
-		if ctx.Err() == nil {
-			logger.ErrorContext(ctx, "remittance: delete expired idempotency keys failed", "error", err)
-		}
-		return
-	}
-	if deleted > 0 {
-		logger.InfoContext(ctx, "remittance: deleted idempotency keys", "count", deleted)
-	}
-}
-
-// dbNow reads the current time from Postgres with SELECT now(). It uses the
-// database clock so that the sweep and the expires_at values agree (design fact
-// 7). The db argument is any pool or transaction that satisfies idempotency.DBTX.
-func dbNow(ctx context.Context, db idempotency.DBTX) (time.Time, error) {
-	var now time.Time
-	if err := db.QueryRow(ctx, "SELECT now()").Scan(&now); err != nil {
-		return time.Time{}, fmt.Errorf("remittance.dbNow: %w", err)
-	}
-	return now, nil
 }

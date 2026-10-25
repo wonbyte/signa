@@ -9,6 +9,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/wonbyte/signa/internal/health"
 )
 
 // This file is the adjust job. It enforces S10b: a reversed claim ends with
@@ -32,13 +34,16 @@ import (
 
 // candidatesSQL finds reversed claims that still have a positive settled total.
 // The join and HAVING are the same test as the S10b liveness rule. LIMIT bounds
-// one pass, so a large backlog is worked off over several passes.
+// one pass, so a large backlog is worked off over several passes. ORDER BY makes
+// the choice of candidates deterministic (S10b liveness): without it Postgres may
+// return any batch, and which claims come first would change from pass to pass.
 const candidatesSQL = `SELECT c.claim_id
   FROM remit_claims c
   JOIN remit_lines l ON l.claim_id = c.claim_id
  WHERE c.status = 'reversed'
  GROUP BY c.claim_id
 HAVING SUM(l.amount) > 0
+ ORDER BY c.claim_id
  LIMIT $1`
 
 // adjustTxnPrefix is the txn id prefix of an adjustment line. The full txn id is
@@ -55,6 +60,16 @@ type Adjuster struct {
 	batch int
 	// logger receives the warnings the job writes. It is never nil.
 	logger *slog.Logger
+	// beat is the liveness heartbeat of Run. Nil means no heartbeat.
+	beat *health.Heartbeat
+}
+
+// WithHeartbeat makes Run beat h once per pass and returns a. S10b assumes the
+// adjust job keeps running; the liveness probe that watches h restarts a job
+// stuck in a pass. Call it before Run.
+func (a *Adjuster) WithHeartbeat(h *health.Heartbeat) *Adjuster {
+	a.beat = h
+	return a
 }
 
 // NewAdjuster returns an Adjuster that works on pool and reads up to batch
@@ -73,9 +88,15 @@ func NewAdjuster(pool *pgxpool.Pool, batch int, logger *slog.Logger) *Adjuster {
 // the number of claims it adjusted in this pass.
 //
 // A claim that another writer changed between the find and the lock is skipped
-// without an error, so the count can be less than the number of candidates. An
-// error stops the pass and returns the count so far. The claims not yet reached
-// stay candidates, so the next pass picks them up (S10b liveness).
+// without an error, so the count can be less than the number of candidates.
+//
+// A per-claim error does not stop the pass (S10b liveness). One claim that keeps
+// failing, for example because of a bad row or a lock timeout, must not block the
+// claims behind it, so the pass logs nothing itself, goes on with the next claim,
+// and returns every error joined with errors.Join at the end. The count is the
+// number adjusted despite the errors. The failed claims stay candidates, so the
+// next pass retries them. A cancelled context stops the pass at once, because
+// every remaining claim would fail the same way.
 func (a *Adjuster) AdjustOnce(ctx context.Context) (int, error) {
 	if a.batch <= 0 {
 		return 0, fmt.Errorf("remittance.Adjuster.AdjustOnce: batch must be positive, got %d", a.batch)
@@ -87,16 +108,23 @@ func (a *Adjuster) AdjustOnce(ctx context.Context) (int, error) {
 	}
 
 	adjusted := 0
+	var errs []error
 	for _, id := range ids {
 		ok, err := a.adjustOne(ctx, id)
 		if err != nil {
-			return adjusted, fmt.Errorf("remittance.Adjuster.AdjustOnce: claim %s: %w", id, err)
+			errs = append(errs, fmt.Errorf("remittance.Adjuster.AdjustOnce: claim %s: %w", id, err))
+			// Shutdown or a deadline: the rest would fail with the same error, so
+			// stop instead of collecting one copy of it per claim.
+			if ctx.Err() != nil {
+				break
+			}
+			continue
 		}
 		if ok {
 			adjusted++
 		}
 	}
-	return adjusted, nil
+	return adjusted, errors.Join(errs...)
 }
 
 // candidates runs candidatesSQL on the pool and returns the claim ids. The rows
@@ -244,6 +272,8 @@ func (a *Adjuster) Run(ctx context.Context, interval time.Duration) error {
 		if n, err := a.AdjustOnce(ctx); err != nil && ctx.Err() == nil {
 			a.logger.WarnContext(ctx, "remittance: adjust pass failed", "adjusted", n, "err", err)
 		}
+		// The pass ended: the loop is turning (see WithHeartbeat).
+		a.beat.Beat()
 
 		// Waiting in select lets shutdown interrupt the wait at once, instead of
 		// after a full interval.

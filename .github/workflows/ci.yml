@@ -41,17 +41,24 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      # Every tool is pinned to an exact version, so CI gives the same answer
+      # on every run. The two protoc plugins matter most: their versions are
+      # written into the header of each generated file, so an unpinned plugin
+      # makes the drift check below fail on the day it publishes a release.
+      # They must match the headers in internal/pb (protoc-gen-go also matches
+      # google.golang.org/protobuf in go.mod). Bump a version here on purpose,
+      # then run make proto/gen and commit the result.
       - name: Install tools
         run: |
-          go install -tags 'postgres' github.com/golang-migrate/migrate/v4/cmd/migrate@latest
-          go install honnef.co/go/tools/cmd/staticcheck@latest
-          go install golang.org/x/vuln/cmd/govulncheck@latest
-          go install github.com/bufbuild/buf/cmd/buf@latest
-          go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
-          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
-          go install github.com/nats-io/nats-server/v2@latest
-          go install sigs.k8s.io/kustomize/kustomize/v5@latest
-          go install github.com/yannh/kubeconform/cmd/kubeconform@latest
+          go install -tags 'postgres' github.com/golang-migrate/migrate/v4/cmd/migrate@v4.20.1
+          go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
+          go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
+          go install github.com/bufbuild/buf/cmd/buf@v1.75.0
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
+          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2
+          go install github.com/nats-io/nats-server/v2@v2.15.1
+          go install sigs.k8s.io/kustomize/kustomize/v5@v5.8.3
+          go install github.com/yannh/kubeconform/cmd/kubeconform@v0.8.0
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
       # GitHub service containers cannot pass command-line flags, and

@@ -27,6 +27,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/wonbyte/signa/internal/checkout"
+	"github.com/wonbyte/signa/internal/health"
 	"github.com/wonbyte/signa/internal/outbox"
 	claimsv1 "github.com/wonbyte/signa/internal/pb/claims/v1"
 	paymentsv1 "github.com/wonbyte/signa/internal/pb/payments/v1"
@@ -65,6 +66,10 @@ const eventSubjects = "checkout.>"
 // not answer in this time is treated as unreachable and the process exits.
 const pingTimeout = 5 * time.Second
 
+// kickMaxSteps bounds one kick: the longest saga path is three forward steps,
+// the abort, three undo steps and the finish.
+const kickMaxSteps = 8
+
 // stopTimeout bounds the graceful stop of the HTTP server. After it, open
 // connections are cut off so the process cannot hang on a stuck client.
 const stopTimeout = 10 * time.Second
@@ -91,6 +96,9 @@ type config struct {
 	runInterval time.Duration
 	// runBatch is the most checkouts one runner pass advances.
 	runBatch int
+	// runParallel is the most checkouts one runner pass advances at the same
+	// time. Each holds a database connection across a downstream call.
+	runParallel int
 	// callTimeout bounds one gRPC call to payments or claims. A call that does
 	// not answer in time is an error the runner retries (S7).
 	callTimeout time.Duration
@@ -165,6 +173,7 @@ func parseFlags(args []string, out io.Writer) (config, error) {
 	fs.IntVar(&cfg.publishBatch, "publish-batch", 100, "most outbox rows one publisher pass sends")
 	fs.DurationVar(&cfg.runInterval, "run-interval", 500*time.Millisecond, "time between saga runner passes")
 	fs.IntVar(&cfg.runBatch, "run-batch", 50, "most checkouts one runner pass advances")
+	fs.IntVar(&cfg.runParallel, "run-parallel", 4, "most checkouts one runner pass advances at the same time")
 	fs.DurationVar(&cfg.callTimeout, "call-timeout", 5*time.Second, "timeout for one gRPC call to payments or claims")
 	fs.DurationVar(&cfg.sagaTimeout, "saga-timeout", 2*time.Minute, "deadline of a checkout; a saga still running past it is compensated")
 	fs.StringVar(&cfg.otlpEndpoint, "otlp-endpoint", "", "OTLP collector host:port (default: $"+otlpEnv+"; empty turns tracing off)")
@@ -242,8 +251,8 @@ func setupTracing(cfg config, logger *slog.Logger) func() {
 // restart it.
 //
 // Shutdown order matters. The HTTP server stops first, so no new checkout is
-// created. The runner and publisher are cancelled next and awaited, so no step
-// is half done when the connections close. The connections and the pool are
+// created. The runner, the publisher and the kicks are cancelled next and
+// awaited, so no step is half done when the connections close. The connections and the pool are
 // closed last, by the defers.
 func run(ctx context.Context, cfg config, logger *slog.Logger) error {
 	if cfg.dbDSN == "" {
@@ -253,8 +262,8 @@ func run(ctx context.Context, cfg config, logger *slog.Logger) error {
 	// value later, but failing here gives the error at startup, not in a log line
 	// each pass.
 	if cfg.publishInterval <= 0 || cfg.publishBatch <= 0 || cfg.runInterval <= 0 ||
-		cfg.runBatch <= 0 || cfg.callTimeout <= 0 || cfg.sagaTimeout <= 0 {
-		return errors.New("publish-interval, publish-batch, run-interval, run-batch, call-timeout and saga-timeout must be positive")
+		cfg.runBatch <= 0 || cfg.runParallel <= 0 || cfg.callTimeout <= 0 || cfg.sagaTimeout <= 0 {
+		return errors.New("publish-interval, publish-batch, run-interval, run-batch, run-parallel, call-timeout and saga-timeout must be positive")
 	}
 	if cfg.natsURL == "" {
 		return errors.New("nats-url is required (flag or $" + natsEnv + ")")
@@ -341,26 +350,46 @@ func run(ctx context.Context, cfg config, logger *slog.Logger) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	runner := checkout.NewRunner(pool, clients, cfg.runBatch, cfg.callTimeout, logger)
-	publisher := outbox.NewPublisher(pool, outbox.NewJetStreamSink(js), cfg.publishBatch, logger)
+	// Liveness: each background loop beats a heartbeat once per pass, and
+	// GET /livez fails when one stops (spec/README.md, fairness assumptions).
+	// A runner pass is bounded by about one callTimeout per saga in flight; a
+	// publisher pass by one broker round trip per row.
+	monitor := health.NewMonitor()
+	runnerBeat := monitor.Register("saga-runner", health.MaxAge(cfg.runInterval, cfg.callTimeout))
+	publisherBeat := monitor.Register("outbox-publisher", health.MaxAge(cfg.publishInterval, pingTimeout))
+
+	runner := checkout.NewRunner(pool, clients, cfg.runBatch, cfg.callTimeout, logger).
+		WithParallel(cfg.runParallel).WithHeartbeat(runnerBeat)
+	publisher := outbox.NewPublisher(pool, outbox.NewJetStreamSink(js), cfg.publishBatch, logger).
+		WithHeartbeat(publisherBeat)
 	store := checkout.NewStore(pool)
 
-	// The kick runs the first steps of a new checkout right away. Advance is the
-	// same code the runner uses, so a kicked saga and a tick-driven saga cannot
-	// disagree. An error is logged here, because the kick has no caller to return to.
+	// The kick runs a new checkout right away, step after step, until it ends or
+	// a call has an unknown outcome (then the runner retries it after the
+	// backoff). Advance is the same code the runner uses, so a kicked saga and a
+	// tick-driven saga cannot disagree. kickMaxSteps covers the longest path:
+	// three forward steps, the abort, three undo steps and the finish. An error
+	// is logged here, because the kick has no caller to return to.
 	kick := func(ctx context.Context, id checkout.CheckoutID) {
-		if _, err := runner.Advance(ctx, id); err != nil {
+		if _, err := runner.AdvanceUntilBlocked(ctx, id, kickMaxSteps); err != nil && ctx.Err() == nil {
 			logger.Error("checkout: kick advance", "id", id.String(), "error", err)
 		}
 	}
 	handler := checkout.NewHandler(store, kick, cfg.sagaTimeout, logger)
+	// Kicks run under runCtx, so a shutdown cancels them with the runner.
+	handler.BindKicks(runCtx)
 
 	// The telemetry wrapper is the outermost layer. It starts the server span for each
 	// request before the logging and recovery middleware in Routes run, so the span
 	// covers the whole request and the logger can read its trace id.
+	// /livez sits beside the API routes, outside the tracing wrapper, so the
+	// kubelet's probe every few seconds does not make a trace each time.
+	mux := http.NewServeMux()
+	mux.Handle("GET /livez", monitor.Handler())
+	mux.Handle("/", telemetry.HTTPHandler(handler.Routes()))
 	httpSrv := &http.Server{
 		Addr:              cfg.httpAddr,
-		Handler:           telemetry.HTTPHandler(handler.Routes()),
+		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
@@ -425,10 +454,14 @@ func run(ctx context.Context, cfg config, logger *slog.Logger) error {
 	}
 	cancelShutdown()
 
-	// Cancel the runner and publisher and wait for them. This is safe even when the
-	// shutdown came from a signal, because cancel is a no-op after ctx is done.
+	// Cancel the runner, the publisher and the kicks, and wait for all of them
+	// before the deferred closes of the gRPC connections and the pool run. A
+	// kick cut off here leaves an unknown outcome, which the runner resolves
+	// after the restart with the same key. This is safe even when the shutdown
+	// came from a signal, because cancel is a no-op after ctx is done.
 	cancel()
 	wg.Wait()
+	handler.WaitKicks()
 
 	if runErr != nil {
 		return runErr

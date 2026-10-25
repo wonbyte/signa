@@ -115,8 +115,11 @@ type Checkout struct {
 	// downstream service, or "timeout". It is nil while running or done.
 	FailureReason *string
 
-	// Attempts counts the calls that ended with an unknown outcome (transport
-	// error or deadline). It sets the backoff of the next attempt.
+	// Attempts counts the tries of the current transition that ended with an
+	// unknown outcome (transport error or deadline). It is reset to zero each
+	// time a transition is decided. It sets the backoff of the next attempt,
+	// and attempts > 0 tells the saga that an earlier try of the current call
+	// may have landed (knownNotRun in saga.go).
 	Attempts int
 
 	// NextAttemptAt is the earliest time the runner loop picks this saga up

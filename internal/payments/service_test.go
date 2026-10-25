@@ -119,9 +119,8 @@ func svcSameSnap(a, b svcSnap) bool {
 // The stored amounts must equal the ledger sums in the form the spec gives:
 // hold = authorized - captured - released, pharmacy = captured - refunded,
 // and patient = refunded + released - authorized. It also checks S4, that
-// captured <= authorized and refunded <= captured. Released is always zero
-// in these tests because no operation releases a hold yet, but the formula
-// includes it so the check stays right when it does.
+// captured <= authorized and refunded <= captured. Released is non-zero
+// after a Void or an expiry (S9), so the formulas include it.
 func svcCheckS3b(t testing.TB, pool *pgxpool.Pool, id PaymentID) {
 	t.Helper()
 	ctx := context.Background()
@@ -663,8 +662,8 @@ func TestServiceHoldExpired(t *testing.T) {
 	svc := NewService(pool, time.Hour)
 	ctx := context.Background()
 
-	// A 1 millisecond hold. Its expires_at is now() + 1ms on the Postgres
-	// clock, so the sleep below is long enough for it to pass.
+	// A 1 millisecond hold. Its expires_at is clock_timestamp() + 1ms on the
+	// Postgres clock, so the sleep below is long enough for it to pass.
 	auth, err := svc.Authorize(ctx, "expire-auth", 1000, time.Millisecond)
 	if err != nil {
 		t.Fatalf("Authorize: %v", err)

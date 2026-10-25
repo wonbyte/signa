@@ -28,6 +28,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	liveness "github.com/wonbyte/signa/internal/health"
 	"github.com/wonbyte/signa/internal/outbox"
 	"github.com/wonbyte/signa/internal/payments"
 	paymentsv1 "github.com/wonbyte/signa/internal/pb/payments/v1"
@@ -42,6 +43,10 @@ const dsnEnv = "PAYMENTS_DB_DSN"
 // pingTimeout bounds the startup database check. A database that does not
 // answer in this time is treated as unreachable and the process exits.
 const pingTimeout = 5 * time.Second
+
+// livenessCheckEvery is how often the loop heartbeats are checked and the
+// gRPC liveness status is updated. The kubelet probe period is about the same.
+const livenessCheckEvery = 5 * time.Second
 
 // stopTimeout bounds the graceful stop. After it, in-flight RPCs are cut off
 // with Stop so the process cannot hang on a stuck client.
@@ -288,8 +293,15 @@ func run(ctx context.Context, cfg config, logger *slog.Logger) error {
 	defer cancel()
 
 	svc := payments.NewService(pool, cfg.keyTTL)
-	sweeper := payments.NewSweeper(pool, cfg.sweepBatch, logger)
-	publisher := outbox.NewPublisher(pool, outbox.NewJetStreamSink(js), cfg.publishBatch, logger)
+	// One heartbeat per background loop (internal/health). The limits cover the
+	// loop interval plus the longest pass.
+	monitor := liveness.NewMonitor()
+	sweeperBeat := monitor.Register("hold-sweeper", liveness.MaxAge(cfg.sweepInterval, pingTimeout))
+	publisherBeat := monitor.Register("outbox-publisher", liveness.MaxAge(cfg.publishInterval, pingTimeout))
+
+	sweeper := payments.NewSweeper(pool, cfg.sweepBatch, logger).WithHeartbeat(sweeperBeat)
+	publisher := outbox.NewPublisher(pool, outbox.NewJetStreamSink(js), cfg.publishBatch, logger).
+		WithHeartbeat(publisherBeat)
 
 	gs := grpc.NewServer(telemetry.ServerOptions()...)
 	paymentsv1.RegisterPaymentsServiceServer(gs, payments.NewServer(svc, pool))
@@ -302,6 +314,16 @@ func run(ctx context.Context, cfg config, logger *slog.Logger) error {
 	healthpb.RegisterHealthServer(gs, hs)
 	hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
 	hs.SetServingStatus(paymentsv1.PaymentsService_ServiceDesc.ServiceName, healthpb.HealthCheckResponse_SERVING)
+	// Liveness: the kubelet liveness probe asks for liveness.LivenessService,
+	// which WatchGRPC keeps NOT_SERVING while any loop heartbeat is stale
+	// (internal/health). The readiness probe keeps asking for "".
+	go monitor.WatchGRPC(runCtx, hs, livenessCheckEvery, func(err error) {
+		if err != nil {
+			logger.Error("payments: not live, the liveness probe will restart the pod", "error", err)
+		} else {
+			logger.Info("payments: live again")
+		}
+	})
 
 	// Reflection lets grpcurl and similar tools list the services. It is cheap
 	// and read-only, so it stays on in every environment.

@@ -109,3 +109,38 @@ func TestVoidAfterPartialCapture(t *testing.T) {
 		t.Fatalf("capture after void = %+v, %v; want rejected", c, err)
 	}
 }
+
+// TestVoidAfterRefund checks that Void releases the open rest of a hold of a
+// refunded payment: capture 300 of 1000, refund 100, then void. The rest
+// (700) goes back to the patient, the status stays refunded, and S3b holds.
+// A capture after the refund is still refused (wrong_status).
+func TestVoidAfterRefund(t *testing.T) {
+	pool := testdb.Pool(t, "payments", "ledger_entries", "payments", "idempotency_keys", "outbox", "inbox")
+	ctx := context.Background()
+	svc := NewService(pool, time.Hour)
+
+	auth := svcMustAuthorize(t, svc, "k-auth", 1000)
+	id := auth.PaymentID
+	svcMustCapture(t, svc, "k-cap", id, 300)
+	svcMustRefund(t, svc, "k-ref", id, 100)
+
+	if c, err := svc.Capture(ctx, "k-cap-after-refund", id, 1); err != nil || !c.Rejected || c.Reason != reasonWrongStatus {
+		t.Fatalf("capture after refund = %+v, %v; want rejected wrong_status", c, err)
+	}
+
+	v, err := svc.Void(ctx, "k-void", id)
+	if err != nil || v.Rejected || v.Status != StatusRefunded || v.Released != 700 {
+		t.Fatalf("void after refund = %+v, %v; want ok, refunded, released 700", v, err)
+	}
+	p, err := GetPayment(ctx, pool, id)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if p.Status != StatusRefunded || p.Released != 700 || p.Captured != 300 || p.Refunded != 100 {
+		t.Fatalf("after void: %+v", p)
+	}
+	if n := svcTxnRows(t, pool, "k-void"); n != 2 {
+		t.Errorf("void ledger rows = %d, want 2", n)
+	}
+	svcCheckS3b(t, pool, id)
+}

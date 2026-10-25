@@ -30,11 +30,12 @@ package outbox
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/wonbyte/signa/internal/uuid"
 )
 
 var (
@@ -121,23 +122,14 @@ func Enqueue(ctx context.Context, tx pgx.Tx, e Event) (Event, error) {
 	return e, nil
 }
 
-// newEventID returns a random version 4 UUID in the 8-4-4-4-12 hex form. It is
-// built from 16 bytes of crypto/rand, so the package needs no uuid library.
-//
-// The version and variant bits are set as RFC 4122 requires. A UUID with the
-// wrong bits is still accepted by Postgres, but other tools reject it, and a
-// well-formed id is part of the event contract.
+// newEventID returns a random version 4 UUID in the 8-4-4-4-12 hex form, from
+// the shared internal/uuid code. The bytes come from crypto/rand: two services
+// must never make the same id, because the broker and the inbox would drop the
+// second event as a duplicate. A well-formed id is part of the event contract.
 func newEventID() (string, error) {
-	var b [16]byte
-	// crypto/rand is used, not math/rand. Two services must not generate the
-	// same id, because the broker and the inbox would drop the second event as
-	// a duplicate.
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", fmt.Errorf("outbox.newEventID: read random bytes: %w", err)
+	id, err := uuid.New()
+	if err != nil {
+		return "", fmt.Errorf("outbox.newEventID: %w", err)
 	}
-	// Byte 6 holds the version in its high nibble. 0x40 means version 4.
-	b[6] = (b[6] & 0x0f) | 0x40
-	// Byte 8 holds the variant in its two high bits. 0x80 means RFC 4122.
-	b[8] = (b[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+	return uuid.Format(id), nil
 }

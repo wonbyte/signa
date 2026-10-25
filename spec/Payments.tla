@@ -194,14 +194,18 @@ Tick ==
   /\ UNCHANGED <<req, inflight, resp, seen, authorized, captured, refunded,
                  released, expired, expiresAt, capturedAt, ledger>>
 
-\* The sweeper expires a hold with nothing captured once the DB clock is
-\* past the deadline. It releases the whole hold back to the patient in
-\* one transaction, under the same row lock a capture would take, so
-\* Capture and Expire can never both win (S9b).
+\* The sweeper releases whatever is still on hold once the DB clock is past
+\* the deadline, whether or not part of the hold was captured or refunded
+\* first. It runs in one transaction, under the same row lock a capture
+\* would take, so Capture and Expire can never both win (S9b). Only a hold
+\* with nothing captured becomes "expired"; a partly captured payment keeps
+\* its status and only its released amount grows. The review found the old
+\* guard (captured = 0) left the rest of a partly captured hold locked for
+\* ever; the Go sweeper had the same guard.
 Expire ==
-  /\ authorized > 0 /\ captured = 0 /\ ~expired /\ Remaining > 0
+  /\ authorized > 0 /\ Remaining > 0
   /\ now > expiresAt
-  /\ expired' = TRUE
+  /\ expired' = (captured = 0)
   /\ released' = released + Remaining
   /\ ledger' = ledger \o << [txn |-> "expire", acct |-> "hold",    amt |-> -Remaining],
                             [txn |-> "expire", acct |-> "patient", amt |->  Remaining] >>
@@ -242,10 +246,11 @@ S4_Order ==
   /\ refunded <= captured
   /\ captured + released <= authorized
 
-\* S9: an authorized hold past its deadline is eventually expired, unless a
-\* capture lands first (then there is nothing to expire).
+\* S9: money still on hold past the deadline is eventually released. No
+\* capture can land after the deadline (S9b), so only Expire or Void can
+\* bring Remaining to zero. This covers a partly captured hold too.
 S9_Expires ==
-  (authorized > 0 /\ captured = 0 /\ now > expiresAt) ~> (expired \/ captured > 0 \/ Remaining = 0)
+  (Remaining > 0 /\ now > expiresAt) ~> (Remaining = 0)
 
 \* S9b: a capture never lands after the deadline, and an expired hold has
 \* nothing captured. Never both.

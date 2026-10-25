@@ -155,6 +155,9 @@ every push to `main`. Terraform runs from Cloud Shell:
     internal/idempotency     idempotency keys (S1), shared by every service
     internal/outbox          transactional outbox, inbox, JetStream sink (S5, S6, S6b)
     internal/telemetry       OpenTelemetry setup
+    internal/health          loop heartbeats behind the liveness probes
+    internal/uuid            UUID create, format, parse (shared by the id types)
+    internal/dbtx            DBTX, the pgx surface shared by pool and tx
     internal/testdb          test database helper (advisory lock per service)
     internal/pb              generated gRPC code; do not edit
     proto/<service>/v1       protobuf definitions

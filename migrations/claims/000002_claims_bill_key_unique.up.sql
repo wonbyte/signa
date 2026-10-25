@@ -1,0 +1,15 @@
+-- S1 (durable half): one claim row per Bill idempotency key.
+--
+-- The idempotency_keys row is deleted after key-ttl, but the checkout saga may
+-- re-send Bill with the same key ("<checkout id>:bill") days later to learn the
+-- outcome of a call whose reply it lost. claims.bill_key is never deleted, so a
+-- unique index on it lets Bill find the earlier claim and answer with it instead
+-- of running the work again. Every insert into claims (paid, and the rejected
+-- rows for not-covered and duplicate_fill) uses the request's own key as
+-- bill_key, so each key has at most one row. The index also makes two
+-- concurrent first-time Bills with one key safe: the second insert fails and
+-- the service retries and replays the first.
+--
+-- If this fails on an old database, two claims share a bill_key. That breaks S1
+-- already and needs a manual look; do not drop rows blindly.
+CREATE UNIQUE INDEX claims_bill_key_idx ON claims (bill_key);

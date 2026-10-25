@@ -14,6 +14,7 @@ import (
 
 	"github.com/wonbyte/signa/internal/idempotency"
 	"github.com/wonbyte/signa/internal/testdb"
+	"github.com/wonbyte/signa/internal/uuid"
 )
 
 // These are integration tests for RecordRemittance and GetSettlement. They run
@@ -34,11 +35,13 @@ func remitPool(t testing.TB) *pgxpool.Pool {
 // mustNewClaimID returns a fresh claim id or fails the test.
 func mustNewClaimID(t testing.TB) ClaimID {
 	t.Helper()
-	id, err := NewClaimID()
+	// Remittance never mints claim ids (claims does), so tests make a random
+	// one with the shared uuid package.
+	id, err := uuid.New()
 	if err != nil {
-		t.Fatalf("NewClaimID: %v", err)
+		t.Fatalf("uuid.New: %v", err)
 	}
-	return id
+	return ClaimID(id)
 }
 
 // insertClaim writes one remit_claims row directly with SQL, so a test can start
@@ -133,12 +136,9 @@ func sameResult(a, b Result) bool {
 func TestClaimIDRoundTrip(t *testing.T) {
 	seen := map[ClaimID]bool{}
 	for i := 0; i < 50; i++ {
-		id, err := NewClaimID()
-		if err != nil {
-			t.Fatalf("NewClaimID: %v", err)
-		}
+		id := mustNewClaimID(t)
 		if seen[id] {
-			t.Fatalf("NewClaimID returned a duplicate %s", id)
+			t.Fatalf("duplicate id %s", id)
 		}
 		seen[id] = true
 		if id[6]>>4 != 4 {
@@ -544,5 +544,47 @@ func TestGetSettlementNotFound(t *testing.T) {
 	_, err := GetSettlement(context.Background(), pool, mustNewClaimID(t))
 	if !errors.Is(err, ErrNotFound) {
 		t.Fatalf("err = %v, want ErrNotFound", err)
+	}
+}
+
+// TestRecordNotFoundIsNotStored checks the one refusal that is not stored under
+// the idempotency key (S1, design fact 2). remit_claims is a lagging projection,
+// so not_found can be temporary. The first call is refused and leaves no key row.
+// After the projection lands (the claim row appears), a retry with the same key
+// and the same request is decided again and succeeds. Other refusals stay stored;
+// that is covered by TestRecordReplay and TestRecordRefusals.
+func TestRecordNotFoundIsNotStored(t *testing.T) {
+	pool := remitPool(t)
+	svc := NewService(pool, time.Hour)
+	ctx := context.Background()
+	id := mustNewClaimID(t)
+	const key = "late-projection"
+
+	res, err := svc.RecordRemittance(ctx, key, id, 100)
+	if err != nil {
+		t.Fatalf("first call: %v", err)
+	}
+	if !res.Rejected || res.Reason != "not_found" {
+		t.Fatalf("first call = %+v, want rejected not_found", res)
+	}
+	if n := countKeys(t, pool, key); n != 0 {
+		t.Fatalf("key rows after not_found = %d, want 0 (key must be released)", n)
+	}
+
+	// The claims event is consumed: the projection row appears.
+	insertClaim(t, pool, id, 1000, StatusBilled)
+
+	res, err = svc.RecordRemittance(ctx, key, id, 100)
+	if err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if res.Rejected || res.Settlement == nil || res.Settlement.Settled != 100 {
+		t.Fatalf("retry = %+v, want accepted with settled 100", res)
+	}
+	if n := remitLineCount(t, pool, id); n != 1 {
+		t.Fatalf("lines = %d, want 1", n)
+	}
+	if n := countKeys(t, pool, key); n != 1 {
+		t.Fatalf("key rows after success = %d, want 1", n)
 	}
 }
