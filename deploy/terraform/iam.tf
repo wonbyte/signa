@@ -71,7 +71,7 @@ resource "google_project_iam_member" "deployer_roles" {
 # Read the database password, and only that secret, to build the Kubernetes
 # Secret during deploy.
 resource "google_secret_manager_secret_iam_member" "deployer_db_password" {
-  secret_id = google_secret_manager_secret.db_password.id
+  secret_id = google_secret_manager_secret.db_password.secret_id
   role      = "roles/secretmanager.secretAccessor"
   member    = google_service_account.deployer.member
 }

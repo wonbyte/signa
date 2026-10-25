@@ -34,9 +34,3 @@ resource "google_project_service" "apis" {
   service            = each.value
   disable_on_destroy = false
 }
-
-# The project number is needed for the Workload Identity Federation provider
-# name that GitHub Actions uses (projects/<number>/...).
-data "google_project" "this" {
-  project_id = var.project_id
-}

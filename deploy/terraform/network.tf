@@ -52,3 +52,29 @@ resource "google_service_networking_connection" "private_services" {
 
   depends_on = [google_project_service.apis]
 }
+
+# Cloud NAT: outbound internet for the private nodes.
+#
+# The nodes have no external IP (private_cluster_config in gke.tf), and
+# private_ip_google_access covers only Google APIs. The base manifests pull
+# busybox, migrate, nats, the OpenTelemetry collector, and Jaeger from
+# docker.io, and NAT is what makes those pulls possible. Without it every pod
+# sits in ImagePullBackOff. AUTO_ONLY lets Google allocate the NAT addresses.
+resource "google_compute_router" "nat" {
+  name    = "signa-nat"
+  region  = var.region
+  network = google_compute_network.vpc.id
+}
+
+resource "google_compute_router_nat" "nat" {
+  name                               = "signa-nat"
+  router                             = google_compute_router.nat.name
+  region                             = var.region
+  nat_ip_allocate_option             = "AUTO_ONLY"
+  source_subnetwork_ip_ranges_to_nat = "ALL_SUBNETWORKS_ALL_IP_RANGES"
+
+  log_config {
+    enable = true
+    filter = "ERRORS_ONLY"
+  }
+}

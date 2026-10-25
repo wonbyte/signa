@@ -44,10 +44,15 @@ git, and psql.
          --location=us-central1 --uniform-bucket-level-access
        gcloud storage buckets update gs://signa-512617-tfstate --versioning
 
-3. Get the code:
+3. Get the code. The deploy workflow runs on pushes to `main`, so first merge
+   the work branch into `main` (on GitHub, or locally with `git merge`). Then,
+   in Cloud Shell:
 
        git clone https://github.com/wonbyte/ideal-enigma.git
        cd ideal-enigma
+
+   If `main` is not merged yet, add `git checkout claude/spec-layer-1` after
+   the `cd`; Terraform works from any branch that has `deploy/terraform`.
 
 4. Create the environment. The first apply takes 15 to 25 minutes; the cluster
    and the database instance are the slow parts. Answer `y` to the Makefile
