@@ -16,18 +16,20 @@ import (
 // captureRaceSQL is the capture UPDATE the Capture path runs under the row
 // lock. It is copied here on purpose: the test must run the same write that
 // the service runs, and the test must not call the service itself. Keep it
-// in step with the service's capture statement. Its guards are the S9b
-// guards: the status must still allow a capture, and now() must be on or
-// before expires_at, both checked by Postgres inside the locked transaction.
+// in step with captureSQL in service.go. Its guards are the S9b guards: the
+// status must still allow a capture, and the clock must be on or before
+// expires_at. As in the service, the clock is clock_timestamp() read after
+// the row lock (design fact 7); here it is read inline, which is the same
+// instant for a single statement run right after the lock.
 const captureRaceSQL = `UPDATE payments
    SET captured = captured + $2,
        status = 'captured',
-       captured_at = COALESCE(captured_at, now()),
-       updated_at = now()
+       captured_at = COALESCE(captured_at, clock_timestamp()),
+       updated_at = clock_timestamp()
  WHERE id = $1
    AND status IN ('authorized', 'captured')
-   AND captured + $2 <= authorized
-   AND now() <= expires_at`
+   AND captured + released + $2 <= authorized
+   AND clock_timestamp() <= expires_at`
 
 // sweepPool connects to the payments test database and wipes the tables the
 // sweeper tests use. It skips the test when SIGNA_TEST_PAYMENTS_DSN is unset.
@@ -177,10 +179,12 @@ func TestSweepExpireFutureHold(t *testing.T) {
 	}
 }
 
-// TestSweepExpireCapturedRow checks that a row already captured is never
-// expired, even when its expires_at is in the past. The row is built past
-// its deadline on purpose, so the only reason ExpireHold returns false is the
-// status guard (step 2 of ExpireHold), not the clock guard.
+// TestSweepExpireCapturedRow checks that a row captured IN FULL is never
+// touched by expiry, even when its expires_at is in the past. The row is
+// built past its deadline on purpose, so the only reason ExpireHold returns
+// false is that nothing is left on hold (step 2 of ExpireHold), not the
+// clock guard. A partly captured row is expired for its open rest; see
+// TestSweepExpireRemainingHold.
 //
 // captured_at is one second before expires_at, so the row satisfies the S9b
 // CHECK. The capture was in time, and the sweeper must not change that.
@@ -330,15 +334,18 @@ func TestSweepExpireOnce(t *testing.T) {
 // The 500 ms wait is longer than the 300 ms expiry, so the sweeper's
 // attempts that land during the lock must wait. Depending on timing, one of
 // two outcomes is valid, and both are checked:
-//   - The capture committed before the hold expired. The status is captured,
-//     and the sweeper must return false. captured_at is at or before
-//     expires_at.
+//   - The capture committed before the hold expired. The status is captured
+//     and captured_at is at or before expires_at. The rest of the hold
+//     (authorized - captured) is still open and past expires_at once the
+//     sweeper runs, so the sweeper releases exactly that rest (S9) and
+//     returns true; the status stays captured.
 //   - The capture ran after the hold expired and affected 0 rows. The status
 //     is expired, the sweeper must return true, and released equals
 //     authorized.
 //
 // Neither outcome may be a mix: a captured row can never also be expired,
-// and captured_at can never be after expires_at. The money must balance
+// the captured money is never released, and captured_at can never be after
+// expires_at. The money must balance
 // too: released + captured <= authorized.
 func TestSweepRaceCaptureVsExpire(t *testing.T) {
 	pool := sweepPool(t)
@@ -418,8 +425,13 @@ func TestSweepRaceCaptureVsExpire(t *testing.T) {
 		if captureRows != 1 {
 			t.Errorf("status captured but capture affected %d rows, want 1", captureRows)
 		}
-		if res.won {
-			t.Error("sweeper expired a captured hold (S9b violated)")
+		// The sweeper released only the open rest of the hold, never the
+		// captured part (S9 with S9b).
+		if !res.won {
+			t.Error("status captured but the sweeper did not release the rest of the hold (S9)")
+		}
+		if p.Captured != captureAmount || p.Released != authorized-captureAmount {
+			t.Errorf("captured=%d released=%d, want %d and %d", p.Captured, p.Released, captureAmount, authorized-captureAmount)
 		}
 	case StatusExpired:
 		if captureRows != 0 {

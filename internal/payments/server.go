@@ -30,11 +30,18 @@ import (
 //     checkout saga branches on that field, so a refusal must reach it as data.
 //   - A key reused for a different request (idempotency.ErrRequestMismatch) is
 //     codes.InvalidArgument: the client sent a bad request, not a retry.
+//   - A key with a reserved system prefix (ErrReservedKey) is
+//     codes.InvalidArgument. Nothing is claimed for it.
 //   - Anything else is codes.Internal with a generic message. The real error is
 //     logged on the server, and SQL text never reaches the client.
 //
 // gRPC errors are for transport and infrastructure failures and for malformed
 // input. Business outcomes travel in the response body.
+//
+// The Outcome of a write is built from the service Result alone, never from a
+// fresh read of the payment. The Result is the value stored under the
+// idempotency key, so a retried key gets the first reply byte for byte (S1),
+// not the payment as it is now. It also saves one database read per write.
 
 // maxTTLSeconds is the largest ttl_seconds that fits in a time.Duration. A
 // larger value would overflow when it is multiplied by time.Second and turn
@@ -42,7 +49,7 @@ import (
 const maxTTLSeconds = int64(math.MaxInt64 / int64(time.Second))
 
 // Server adapts Service to the generated PaymentsServiceServer interface. It
-// holds the Service for the write operations and the pool for the reads.
+// holds the Service for the write operations and the pool for GetPayment.
 //
 // The embedded UnimplementedPaymentsServiceServer is required by the generated
 // code (forward compatibility). It is embedded by value, as the generator
@@ -54,7 +61,7 @@ type Server struct {
 
 	// svc runs the Authorize, Capture and Refund operations.
 	svc *Service
-	// pool is used by GetPayment and by the read-back after each write.
+	// pool is used by GetPayment only. Write replies come from the Result.
 	pool *pgxpool.Pool
 }
 
@@ -68,8 +75,8 @@ func NewServer(svc *Service, pool *pgxpool.Pool) *Server {
 // client idempotency key (S1). A retry with the same key gets the same payment.
 //
 // Authorize has no business rejections, so the outcome is always accepted. The
-// returned payment is read back after the write, which gives the full view
-// including released and expires_at.
+// returned payment is the full state in the Result, including released and
+// expires_at.
 func (s *Server) Authorize(ctx context.Context, req *paymentsv1.AuthorizeRequest) (*paymentsv1.AuthorizeResponse, error) {
 	key, amount, ttl, err := parseAuthorizeRequest(req)
 	if err != nil {
@@ -81,11 +88,7 @@ func (s *Server) Authorize(ctx context.Context, req *paymentsv1.AuthorizeRequest
 		return nil, serviceError(ctx, "authorize", err)
 	}
 
-	out, err := s.outcome(ctx, "authorize", res)
-	if err != nil {
-		return nil, err
-	}
-	return &paymentsv1.AuthorizeResponse{Outcome: out}, nil
+	return &paymentsv1.AuthorizeResponse{Outcome: outcome(res)}, nil
 }
 
 // Capture moves req.AmountMinor from the hold to the pharmacy for req.PaymentId.
@@ -102,11 +105,7 @@ func (s *Server) Capture(ctx context.Context, req *paymentsv1.CaptureRequest) (*
 		return nil, serviceError(ctx, "capture", err)
 	}
 
-	out, err := s.outcome(ctx, "capture", res)
-	if err != nil {
-		return nil, err
-	}
-	return &paymentsv1.CaptureResponse{Outcome: out}, nil
+	return &paymentsv1.CaptureResponse{Outcome: outcome(res)}, nil
 }
 
 // Refund moves req.AmountMinor from the pharmacy back to the patient for
@@ -123,11 +122,7 @@ func (s *Server) Refund(ctx context.Context, req *paymentsv1.RefundRequest) (*pa
 		return nil, serviceError(ctx, "refund", err)
 	}
 
-	out, err := s.outcome(ctx, "refund", res)
-	if err != nil {
-		return nil, err
-	}
-	return &paymentsv1.RefundResponse{Outcome: out}, nil
+	return &paymentsv1.RefundResponse{Outcome: outcome(res)}, nil
 }
 
 // Void releases whatever is still on hold. It needs a key and a payment id
@@ -147,11 +142,7 @@ func (s *Server) Void(ctx context.Context, req *paymentsv1.VoidRequest) (*paymen
 		return nil, serviceError(ctx, "void", err)
 	}
 
-	out, err := s.outcome(ctx, "void", res)
-	if err != nil {
-		return nil, err
-	}
-	return &paymentsv1.VoidResponse{Outcome: out}, nil
+	return &paymentsv1.VoidResponse{Outcome: outcome(res)}, nil
 }
 
 // GetPayment reads one payment by id. An unknown id is codes.NotFound. This is
@@ -172,32 +163,44 @@ func (s *Server) GetPayment(ctx context.Context, req *paymentsv1.GetPaymentReque
 	return &paymentsv1.GetPaymentResponse{Payment: toProto(p)}, nil
 }
 
-// outcome builds the proto Outcome for a Result from a write. It reads the
-// payment back from the pool, because the Result is small on purpose: it is the
-// value stored under the idempotency key (S1), and a replay decodes it. Released
-// and ExpiresAt are not in the Result, so the read supplies them.
+// outcome builds the proto Outcome for a Result from a write, from the Result
+// alone. It makes no database read: the Result is what is stored under the
+// idempotency key (S1), so the first reply and every replay of it are built
+// from the same bytes and are identical. The Result carries the full state
+// (amounts, released, expires_at, captured_at), so nothing is missing.
 //
-// The read runs outside the write's transaction, after commit. It is only a
-// view. If another write commits between the commit and this read, the view
-// shows that newer state, which is the current state the client should see.
-//
-// For a rejection of a payment that does not exist, the read finds nothing and
-// the Payment field stays nil, as the proto contract allows.
-func (s *Server) outcome(ctx context.Context, op string, res Result) (*paymentsv1.Outcome, error) {
-	p, err := GetPayment(ctx, s.pool, res.PaymentID)
-	if err != nil {
-		// A not-found payment is only acceptable as a rejection (reason
-		// not_found). A successful write whose row is gone is a bug.
-		if errors.Is(err, ErrPaymentNotFound) && res.Rejected {
-			return &paymentsv1.Outcome{Rejected: true, Reason: res.Reason}, nil
-		}
-		return nil, internalError(ctx, op+" read back", err)
+// For a rejection of a payment that does not exist (reason not_found) the
+// Result has no status, and the Payment field stays nil, as the proto
+// contract allows.
+func outcome(res Result) *paymentsv1.Outcome {
+	out := &paymentsv1.Outcome{Rejected: res.Rejected, Reason: res.Reason}
+	if res.Status != "" {
+		out.Payment = resultToProto(res)
 	}
-	return &paymentsv1.Outcome{
-		Payment:  toProto(p),
-		Rejected: res.Rejected,
-		Reason:   res.Reason,
-	}, nil
+	return out
+}
+
+// resultToProto converts the payment state in a Result to its proto form,
+// the same shape toProto gives for a stored row. A zero ExpiresAt can only
+// come from a reply stored before Result carried it; it is left unset on the
+// wire rather than sent as the year-1 time. A zero CapturedAt means "not
+// captured yet" and is left unset too (S9b).
+func resultToProto(res Result) *paymentsv1.Payment {
+	out := &paymentsv1.Payment{
+		Id:              res.PaymentID.String(),
+		Status:          statusToProto(res.Status),
+		AuthorizedMinor: res.Authorized,
+		CapturedMinor:   res.Captured,
+		RefundedMinor:   res.Refunded,
+		ReleasedMinor:   res.Released,
+	}
+	if !res.ExpiresAt.IsZero() {
+		out.ExpiresAt = timestamppb.New(res.ExpiresAt)
+	}
+	if !res.CapturedAt.IsZero() {
+		out.CapturedAt = timestamppb.New(res.CapturedAt)
+	}
+	return out
 }
 
 // parseAuthorizeRequest checks the shape of an AuthorizeRequest and returns the
@@ -280,9 +283,10 @@ func parsePaymentIDField(raw string) (PaymentID, error) {
 }
 
 // serviceError maps an error returned by a Service write to a gRPC status. The
-// two client errors are InvalidArgument, and everything else is Internal. The
-// function never returns a business refusal; those come back as a Result with
-// Rejected set, and they never reach this function.
+// three client errors (bad amount, reused key, reserved key) are
+// InvalidArgument, and everything else is Internal. The function never
+// returns a business refusal; those come back as a Result with Rejected set,
+// and they never reach this function.
 func serviceError(ctx context.Context, op string, err error) error {
 	// ErrInvalidAmount can only come back here if the gRPC check missed it. It
 	// is still a client error, so it maps to the same code.
@@ -294,6 +298,11 @@ func serviceError(ctx context.Context, op string, err error) error {
 	// request, so the reply says so, and the client can pick a new key.
 	if errors.Is(err, idempotency.ErrRequestMismatch) {
 		return status.Error(codes.InvalidArgument, "idempotency_key was reused for a different request")
+	}
+	// A key in the system txn namespace could collide with a ledger txn of
+	// the sweeper (see ErrReservedKey). The client must pick another key.
+	if errors.Is(err, ErrReservedKey) {
+		return status.Error(codes.InvalidArgument, "idempotency_key uses a reserved prefix")
 	}
 	return internalError(ctx, op, err)
 }

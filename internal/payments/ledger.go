@@ -7,8 +7,8 @@ import (
 	"math/big"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/wonbyte/signa/internal/dbtx"
 )
 
 // Account names one ledger account. The set is fixed by a CHECK constraint
@@ -63,28 +63,11 @@ var (
 	ErrMixedTxn = errors.New("payments: all entries must share one payment id and txn id")
 )
 
-// DBTX is the read and write surface shared by *pgxpool.Pool, *pgx.Conn and
-// pgx.Tx. Read-only helpers take a DBTX, so the same code runs against a
-// pool outside a transaction or against a transaction inside one.
-//
-// The method set and signatures match the pgx types exactly. The
-// compile-time assertions below fail the build if one of them drifts.
-type DBTX interface {
-	// Exec runs a statement that returns no rows and reports the command tag.
-	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
-	// Query runs a statement that returns rows. The caller must close the rows.
-	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
-	// QueryRow runs a statement that returns at most one row.
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
-}
-
-// Each of these types must satisfy DBTX. The blank assignments are checked
-// at compile time and cost nothing at run time.
-var (
-	_ DBTX = (*pgxpool.Pool)(nil)
-	_ DBTX = (*pgx.Conn)(nil)
-	_ DBTX = pgx.Tx(nil)
-)
+// DBTX is the pgx surface shared by *pgxpool.Pool, *pgx.Conn and pgx.Tx, so
+// one helper serves a pool or a transaction. It is an alias of dbtx.DBTX, the
+// single definition (which also holds the compile-time checks), kept under
+// this name so callers of this package do not change.
+type DBTX = dbtx.DBTX
 
 // insertEntrySQL inserts one ledger row. The id and created_at columns are
 // filled by the database defaults, so they are not listed here.

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -12,6 +13,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/wonbyte/signa/internal/health"
 	claimsv1 "github.com/wonbyte/signa/internal/pb/claims/v1"
 	paymentsv1 "github.com/wonbyte/signa/internal/pb/payments/v1"
 )
@@ -115,6 +117,11 @@ type Runner struct {
 	// batch is the most sagas RunOnce advances in one pass.
 	batch int
 
+	// parallel is the most sagas RunOnce advances at the same time. Each one
+	// holds a row lock and a pooled connection across a downstream call, so
+	// this also bounds how many pool connections the runner uses.
+	parallel int
+
 	// callTimeout bounds every downstream call. A call that runs longer is
 	// treated as an unknown outcome and retried, so no row lock is held
 	// for longer than one callTimeout per call.
@@ -122,6 +129,9 @@ type Runner struct {
 
 	// logger receives the retries and the unexpected replies.
 	logger *slog.Logger
+
+	// beat is the liveness heartbeat of Run. Nil means no heartbeat.
+	beat *health.Heartbeat
 }
 
 // NewRunner returns a Runner. batch is the most sagas RunOnce advances in one
@@ -137,7 +147,31 @@ func NewRunner(pool *pgxpool.Pool, clients Clients, batch int, callTimeout time.
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Runner{pool: pool, clients: clients, batch: batch, callTimeout: callTimeout, logger: logger}
+	return &Runner{pool: pool, clients: clients, batch: batch, parallel: defaultParallel, callTimeout: callTimeout, logger: logger}
+}
+
+// defaultParallel is the parallel value of a new Runner. Four keeps a slow
+// downstream service from holding up the whole batch, and stays far below
+// the default pgxpool size (the larger of 4 and the number of CPUs).
+const defaultParallel = 4
+
+// WithHeartbeat makes Run beat h once per pass and returns r, so it chains
+// after NewRunner. S7 assumes the orchestrator keeps running; the liveness
+// probe that watches h restarts a runner stuck in a pass. Call it before Run.
+func (r *Runner) WithHeartbeat(h *health.Heartbeat) *Runner {
+	r.beat = h
+	return r
+}
+
+// WithParallel sets how many sagas one RunOnce pass advances at the same time
+// and returns r, so it chains after NewRunner. Values below 1 become 1. Call it
+// before Run starts; it is not safe to change while a pass runs.
+func (r *Runner) WithParallel(n int) *Runner {
+	if n < 1 {
+		n = 1
+	}
+	r.parallel = n
+	return r
 }
 
 // runnableSQL picks the sagas that have work. It is a plain read: the lock is
@@ -195,19 +229,79 @@ func (r *Runner) RunOnce(ctx context.Context) (int, error) {
 	// Each saga has its own transaction, so one failing saga cannot roll back
 	// another. Advance takes the row lock with SKIP LOCKED, so two runners that
 	// share this batch never step the same saga twice at once.
-	touched := 0
-	var errs []error
+	//
+	// Up to r.parallel sagas run at once. Each advance holds a row lock and a
+	// connection across one downstream call (up to callTimeout), so running
+	// them one after another would let one slow service stall every saga in
+	// the batch for batch * callTimeout. The semaphore is a buffered channel:
+	// a send takes a slot and blocks while all slots are busy.
+	var (
+		mu      sync.Mutex
+		touched int
+		errs    []error
+		wg      sync.WaitGroup
+	)
+	sem := make(chan struct{}, r.parallel)
 	for _, id := range ids {
-		_, locked, err := r.advance(ctx, id)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("checkout.Runner.RunOnce: %s: %w", id, err))
-			continue
-		}
-		if locked {
-			touched++
-		}
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(id CheckoutID) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			_, locked, err := r.advance(ctx, id)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				errs = append(errs, fmt.Errorf("checkout.Runner.RunOnce: %s: %w", id, err))
+				return
+			}
+			if locked {
+				touched++
+			}
+		}(id)
 	}
+	wg.Wait()
 	return touched, errors.Join(errs...)
+}
+
+// AdvanceUntilBlocked calls Advance on one saga again and again, so a new
+// checkout can run all its steps at once instead of one step per runner tick.
+// It stops at the first of:
+//
+//   - a terminal state (done or compensated);
+//   - an unknown outcome (attempts > 0): the backoff decides the next try, and
+//     the runner makes it;
+//   - no progress: the row did not change, which is what Advance returns when
+//     another runner holds the lock;
+//   - maxSteps calls (values below 1 become 1), a bound for safety;
+//   - ctx ending.
+//
+// It returns the last checkout seen. Every call is a full Advance, so this is
+// exactly as safe as the runner calling Advance maxSteps times in a row.
+func (r *Runner) AdvanceUntilBlocked(ctx context.Context, id CheckoutID, maxSteps int) (*Checkout, error) {
+	if maxSteps < 1 {
+		maxSteps = 1
+	}
+	var last *Checkout
+	for i := 0; i < maxSteps; i++ {
+		if err := ctx.Err(); err != nil {
+			return last, err
+		}
+		co, err := r.Advance(ctx, id)
+		if err != nil {
+			return last, err
+		}
+		if co.State == StateDone || co.State == StateCompensated || co.Attempts > 0 {
+			return co, nil
+		}
+		// updated_at changes on every saved step, so an equal value means this
+		// call did not get the lock and changed nothing.
+		if last != nil && co.UpdatedAt.Equal(last.UpdatedAt) {
+			return co, nil
+		}
+		last = co
+	}
+	return last, nil
 }
 
 // Advance drives one saga by one step and returns the checkout after the step.
@@ -241,6 +335,8 @@ func (r *Runner) Run(ctx context.Context, interval time.Duration) error {
 		if _, err := r.RunOnce(ctx); err != nil && ctx.Err() == nil {
 			r.logger.Error("checkout run pass failed", "err", err)
 		}
+		// The pass ended: the loop is turning (see WithHeartbeat).
+		r.beat.Beat()
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -300,6 +396,12 @@ func (r *Runner) advance(ctx context.Context, id CheckoutID) (*Checkout, bool, e
 			return nil, false, err
 		}
 	} else {
+		// The transition is decided. Attempts counts the unknown outcomes of
+		// the CURRENT transition only, so it starts again at zero. That makes
+		// "attempts > 0" mean "an earlier try of this very call may have
+		// landed", which knownNotRun relies on, and it keeps the backoff of
+		// one slow step from carrying over to the next.
+		co.Attempts = 0
 		if err := r.save(ctx, tx, co, prev, 0); err != nil {
 			return nil, false, err
 		}
@@ -396,9 +498,11 @@ func (r *Runner) forward(ctx context.Context, co *Checkout, dbNow time.Time) err
 func (r *Runner) forwardBill(ctx context.Context, co *Checkout) error {
 	out, err := r.callBill(ctx, co)
 	if err != nil {
-		if isPermanent(err) {
-			// The service refused the request outright; nothing ran. Fail the
-			// step and compensate (Abort), as for a business refusal.
+		if knownNotRun(err, co.Attempts) {
+			// The call is proven to have done nothing (see knownNotRun). Fail
+			// the step and compensate (Abort), as for a business refusal. A
+			// failed step is skipped by compensation, so "failed" must only
+			// ever mean "known not to have run".
 			co.BillStep = StepFailed
 			setFailure(co, permanentReason("bill", err), "")
 			co.State = StateCompensating
@@ -443,7 +547,7 @@ func (r *Runner) forwardAuthorize(ctx context.Context, co *Checkout, dbNow time.
 	}
 	out, err := r.callAuthorize(ctx, co, dbNow)
 	if err != nil {
-		if isPermanent(err) {
+		if knownNotRun(err, co.Attempts) {
 			co.AuthorizeStep = StepFailed
 			setFailure(co, permanentReason("authorize", err), "")
 			co.State = StateCompensating
@@ -471,7 +575,7 @@ func (r *Runner) forwardAuthorize(ctx context.Context, co *Checkout, dbNow time.
 func (r *Runner) forwardCapture(ctx context.Context, co *Checkout) error {
 	out, err := r.callCapture(ctx, co)
 	if err != nil {
-		if isPermanent(err) {
+		if knownNotRun(err, co.Attempts) {
 			co.CaptureStep = StepFailed
 			setFailure(co, permanentReason("capture", err), "")
 			co.State = StateCompensating
@@ -521,8 +625,9 @@ func (r *Runner) compensate(ctx context.Context, co *Checkout, dbNow time.Time) 
 //   - payment_id is NULL: the capture was never sent. The capture is sent only
 //     after the authorize record is done, and that record sets payment_id in the
 //     same transaction. So no capture request can be in flight. Undone, no call.
-//   - capture_step is failed: the service refused the capture, so nothing was
-//     captured. Undone, no refund. This is the case of a hold that expired.
+//   - capture_step is failed: the capture is known not to have run (a business
+//     refusal, or an error that proves nothing ran, see knownNotRun). Undone,
+//     no refund. This is the case of a hold that expired.
 //   - capture_step is pending: we do not know whether the capture landed. This
 //     is the FENCE of Saga.tla. It is implemented with the idempotency key
 //     instead of a flag at the service: Capture is sent again with
@@ -547,10 +652,10 @@ func (r *Runner) undoCapture(ctx context.Context, co *Checkout) error {
 	if co.CaptureStep == StepPending {
 		// FENCE (Saga.tla Compensate on a pending step). Pin the outcome.
 		out, err := r.callCapture(ctx, co)
-		if err != nil {
+		if err != nil && !pinRefused(err) {
 			return err
 		}
-		if out.GetRejected() {
+		if err != nil || out.GetRejected() {
 			// Nothing was captured, and the refusal is now stored under the key.
 			co.CaptureStep = StepUndone
 			return nil
@@ -605,10 +710,10 @@ func (r *Runner) undoAuthorize(ctx context.Context, co *Checkout, dbNow time.Tim
 		}
 		// FENCE: pin the authorize outcome with its key.
 		out, err := r.callAuthorize(ctx, co, dbNow)
-		if err != nil {
+		if err != nil && !pinRefused(err) {
 			return err
 		}
-		if out.GetRejected() {
+		if err != nil || out.GetRejected() {
 			co.AuthorizeStep = StepUndone
 			return nil
 		}
@@ -653,11 +758,13 @@ func (r *Runner) undoBill(ctx context.Context, co *Checkout) error {
 	if co.BillStep == StepPending {
 		// FENCE: pin the bill outcome with its key.
 		out, err := r.callBill(ctx, co)
-		if err != nil {
+		if err != nil && !pinRefused(err) {
 			return err
 		}
+		// A refused pin has no reply (out is nil); the nil getters are safe
+		// and leave the claim id as it is.
 		setClaimID(co, out.GetClaim())
-		if out.GetRejected() {
+		if err != nil || out.GetRejected() {
 			co.BillStep = StepFailed
 		} else {
 			co.BillStep = StepDone
@@ -692,29 +799,89 @@ func setClaimID(co *Checkout, claim *claimsv1.Claim) {
 	co.ClaimID = &cid
 }
 
-// isPermanent reports whether a downstream call failed in a way that will
-// fail again if repeated as-is. A gRPC status with one of these codes means
-// the service looked at the request and refused it before doing any work:
-// the outcome is KNOWN (nothing happened), not unknown. Retrying it forever
-// would stall the saga and break S7, so the forward path treats it as a
-// failed step and compensates. Every other error (Unavailable,
-// DeadlineExceeded, Canceled, Internal, Unknown, ...) may hide a request
-// that did land, so it stays "unknown outcome" and is re-sent with the same
-// idempotency key (Observe in Saga.tla).
-func isPermanent(err error) bool {
+// refusal classifies a gRPC error by what it proves about the call.
+type refusal int
+
+const (
+	// notRefused: the error proves nothing. The request may have landed
+	// (Unavailable, DeadlineExceeded, Canceled, Internal, Unknown, a plain
+	// error). The outcome is unknown and the call is re-sent with the same key
+	// (Observe in Saga.tla).
+	notRefused refusal = iota
+
+	// refusedRequest: InvalidArgument or OutOfRange. The downstream services
+	// validate the request before they claim the key or do any work, and the
+	// saga sends the exact same request every time under one key. So this
+	// answer is a property of the request itself: no copy of it, earlier or
+	// later, can have landed.
+	refusedRequest
+
+	// refusedEnvironment: FailedPrecondition, PermissionDenied,
+	// Unauthenticated, Unimplemented. These can come from the environment
+	// (an auth layer, a mesh, a service in the middle of a rollout), not from
+	// the request. This try did nothing, but an EARLIER try of the same call
+	// may have landed before the environment changed.
+	refusedEnvironment
+)
+
+// classify returns what err proves about the call that returned it.
+func classify(err error) refusal {
 	st, ok := status.FromError(err)
 	if !ok {
-		return false
+		return notRefused
 	}
 	switch st.Code() {
-	case codes.InvalidArgument, codes.FailedPrecondition, codes.OutOfRange,
-		codes.PermissionDenied, codes.Unauthenticated, codes.Unimplemented:
+	case codes.InvalidArgument, codes.OutOfRange:
+		return refusedRequest
+	case codes.FailedPrecondition, codes.PermissionDenied, codes.Unauthenticated, codes.Unimplemented:
+		return refusedEnvironment
+	}
+	return notRefused
+}
+
+// knownNotRun reports whether a forward call that failed with err is proven to
+// have done nothing at all, across every try made with its key. Only then may
+// the step be marked failed: compensation skips a failed step without a fence,
+// so a wrong "failed" would leave its effect in place and break S8.
+//
+// priorUnknown is the number of earlier tries of this same call that ended
+// with an unknown outcome (the saga's attempts counter, which is reset each
+// time a transition is decided).
+//
+//   - refusedRequest proves it in every case (see refusal).
+//   - refusedEnvironment proves it only when no earlier try may have landed.
+//     After an unknown outcome it proves nothing about that earlier try, so
+//     the call stays pending and is retried. If the environment stays broken,
+//     the deadline moves the saga to compensation, which pins the pending step
+//     (fact 5) and so learns the real outcome.
+//   - anything else is an unknown outcome.
+//
+// Without this rule a permanent code is a "failed" step even on a retry, and
+// a capture that landed on the first try (reply lost) is skipped by
+// compensation: the saga ends compensated with the copay still captured.
+func knownNotRun(err error, priorUnknown int) bool {
+	switch classify(err) {
+	case refusedRequest:
 		return true
+	case refusedEnvironment:
+		return priorUnknown == 0
 	}
 	return false
 }
 
-// permanentReason builds the failure_reason for a permanent downstream error:
+// pinRefused reports whether a pinned call (the fence in compensation) failed
+// with an answer that proves the step never ran: refusedRequest. The pinned
+// request is the exact request of the forward step, so if validation refuses
+// it now, it refused every earlier copy too. The step is then undone with no
+// further call, which keeps one bad request from stalling compensation forever
+// (S7). Environment refusals prove nothing about earlier copies, so they stay
+// unknown and are retried.
+func pinRefused(err error) bool {
+	return classify(err) == refusedRequest
+}
+
+// permanentReason builds the failure_reason for a forward call that failed
+// with an error that proves it did nothing (knownNotRun):
 // "<step>_error:<code>", for example "bill_error:InvalidArgument".
 func permanentReason(step string, err error) string {
 	return step + "_error:" + status.Code(err).String()

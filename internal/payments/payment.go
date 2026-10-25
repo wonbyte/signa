@@ -19,6 +19,13 @@ import (
 // A payment is "captured" after its first capture even if more of the hold
 // is still open. It is "refunded" after its first refund even if only part
 // was refunded. The amounts, not the status, carry the exact numbers.
+//
+// The open part of the hold (authorized - captured - released) can be
+// released while the payment is captured or refunded: by the sweeper once
+// expires_at has passed (S9), or by Void. Such a release only grows
+// released. The status stays captured or refunded, because the money that
+// already moved to the pharmacy stays moved. Only a payment with nothing
+// captured moves to expired or voided.
 type Status string
 
 const (
@@ -57,15 +64,31 @@ type Payment struct {
 	UpdatedAt  time.Time
 }
 
+// paymentColumns is the column list every reader of a payment row scans,
+// in the order scanPayment expects. It is shared by selectPaymentSQL and by
+// the RETURNING clause of every write (returningPayment), so a write hands
+// back the exact row it left behind and the column order lives in one place.
+const paymentColumns = `id, status, authorized, captured, refunded, released,
+       expires_at, captured_at, created_at, updated_at`
+
 // selectPaymentSQL reads one payment. The optional FOR UPDATE suffix is
 // appended by lockPayment so the two readers share one column list.
-const selectPaymentSQL = `SELECT id, status, authorized, captured, refunded, released,
-       expires_at, captured_at, created_at, updated_at
+const selectPaymentSQL = `SELECT ` + paymentColumns + `
   FROM payments
  WHERE id = $1`
 
-// scanPayment reads one row produced by selectPaymentSQL. It is shared by
-// GetPayment and lockPayment so the column order lives in one place.
+// returningPayment is appended to an INSERT or UPDATE of one payment row.
+// The statement then returns the row as it is after the write, in the
+// paymentColumns order, so the caller builds its Result and event from what
+// the database stored instead of re-deriving it in Go (design fact 9: the
+// full state after the change). A guarded UPDATE that matches no row
+// returns no row, which scanPayment reports as pgx.ErrNoRows.
+const returningPayment = `
+RETURNING ` + paymentColumns
+
+// scanPayment reads one row produced by selectPaymentSQL or by a write that
+// ends in returningPayment. It is shared by every reader so the column order
+// lives in one place.
 func scanPayment(row interface{ Scan(dest ...any) error }) (*Payment, error) {
 	var p Payment
 	var id [16]byte
@@ -96,9 +119,12 @@ func GetPayment(ctx context.Context, db DBTX, id PaymentID) (*Payment, error) {
 // lockPayment reads one payment with FOR UPDATE inside tx. The row lock
 // makes concurrent writers to the same payment run one after another, so
 // each one sees the amounts the previous one committed. Every write path
-// (capture, refund, expire) starts with this call. This is how the S4 and
-// S9b guards are safe under concurrency: the guard and the write happen
-// while the row is locked, with the database clock (design fact 7).
+// (capture, refund, void, expire) starts with this call. This is how the S4
+// and S9b guards are safe under concurrency: the guard and the write happen
+// while the row is locked, with the database clock (design fact 7). A time
+// decision reads that clock with clock_timestamp() AFTER this call returns
+// (readDBClock), because the lock wait can be long and now() is frozen at
+// the transaction start.
 func lockPayment(ctx context.Context, tx DBTX, id PaymentID) (*Payment, error) {
 	p, err := scanPayment(tx.QueryRow(ctx, selectPaymentSQL+" FOR UPDATE", [16]byte(id)))
 	if err != nil {

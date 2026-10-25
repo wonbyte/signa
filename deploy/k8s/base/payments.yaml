@@ -141,6 +141,19 @@ spec:
               port: 50051
             initialDelaySeconds: 2
             periodSeconds: 5
+          livenessProbe:
+            # The same gRPC health service, asked for the service name
+            # "liveness". The service sets it NOT_SERVING when one of its
+            # background loops has not finished a pass within its limit
+            # (internal/health). The liveness rules (S6, S9, S10b) assume
+            # those loops keep running, so a wedged loop must restart the pod.
+            # The limits are minutes, so a slow start never trips it.
+            grpc:
+              port: 50051
+              service: liveness
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            failureThreshold: 3
           resources:
             requests:
               cpu: 50m

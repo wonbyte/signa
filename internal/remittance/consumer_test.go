@@ -1,6 +1,7 @@
 package remittance
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -9,6 +10,8 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -42,14 +45,28 @@ type fakeMsg struct {
 	data []byte
 	// acked, naked and termed count the calls to Ack, Nak and Term.
 	acked, naked, termed int
+	// delivered is the delivery count Metadata reports. Zero means the fake has no
+	// metadata, which Handle treats as the first delivery.
+	delivered uint64
+	// delays records the delay of each NakWithDelay call, in call order.
+	delays []time.Duration
 }
 
 // fakeMsg implements jetstream.Msg. The assertion fails the build if the
 // interface changes.
 var _ jetstream.Msg = (*fakeMsg)(nil)
 
-// Metadata returns no metadata. The handler does not read it.
-func (m *fakeMsg) Metadata() (*jetstream.MsgMetadata, error) { return nil, nil }
+// Metadata returns the delivery count set in the delivered field and a fixed
+// stream sequence, or no metadata when delivered is zero.
+func (m *fakeMsg) Metadata() (*jetstream.MsgMetadata, error) {
+	if m.delivered == 0 {
+		return nil, nil
+	}
+	return &jetstream.MsgMetadata{
+		NumDelivered: m.delivered,
+		Sequence:     jetstream.SequencePair{Stream: 42},
+	}, nil
+}
 
 // Data returns the body.
 func (m *fakeMsg) Data() []byte { return m.data }
@@ -72,8 +89,13 @@ func (m *fakeMsg) DoubleAck(context.Context) error { m.acked++; return nil }
 // Nak counts the nak, so a test can see that a failure asked for redelivery.
 func (m *fakeMsg) Nak() error { m.naked++; return nil }
 
-// NakWithDelay counts the nak. The handler does not use it.
-func (m *fakeMsg) NakWithDelay(time.Duration) error { m.naked++; return nil }
+// NakWithDelay counts the nak and records the delay, so a test can check that the
+// delay grows with the delivery count.
+func (m *fakeMsg) NakWithDelay(d time.Duration) error {
+	m.naked++
+	m.delays = append(m.delays, d)
+	return nil
+}
 
 // InProgress does nothing. The handler does not use it.
 func (m *fakeMsg) InProgress() error { return nil }
@@ -357,10 +379,9 @@ func TestHandleRejectedWritesNoRow(t *testing.T) {
 	}
 }
 
-// TestHandleMalformedPayload checks the failure path. A payload that is not JSON
-// makes the apply fail, so the transaction rolls back: no inbox row remains, no
-// claim row is created, the message is Naked for redelivery and Handle returns the
-// error. Because nothing was recorded, a redelivery is applied as if it were new.
+// TestHandleMalformedPayload checks the poison path for a payload that is not
+// JSON: no inbox row, no claim row, the message is Termed (not Naked, since the
+// same bytes would fail again) and Handle returns the error.
 func TestHandleMalformedPayload(t *testing.T) {
 	pool := consumerPool(t)
 	c := newTestConsumer(pool)
@@ -371,8 +392,8 @@ func TestHandleMalformedPayload(t *testing.T) {
 	if err == nil {
 		t.Fatal("Handle returned nil for a malformed payload")
 	}
-	if msg.naked != 1 || msg.acked != 0 {
-		t.Fatalf("naked %d acked %d, want 1 and 0", msg.naked, msg.acked)
+	if msg.termed != 1 || msg.naked != 0 || msg.acked != 0 {
+		t.Fatalf("termed %d naked %d acked %d, want 1 0 0 (poison)", msg.termed, msg.naked, msg.acked)
 	}
 	if n := inboxRows(t, pool, "remittance-test"); n != 0 {
 		t.Fatalf("inbox rows = %d, want 0 (rolled back)", n)
@@ -423,6 +444,177 @@ func TestHandleBadMsgIDTerminates(t *testing.T) {
 	}
 	if _, _, found := projected(t, pool, id); found {
 		t.Fatal("a message with a bad event id created a row")
+	}
+}
+
+// TestNakDelay is a table test of the Nak delay: it starts at the base, doubles
+// with each delivery and stops at the cap.
+func TestNakDelay(t *testing.T) {
+	c := newTestConsumer(nil).WithLimits(Limits{
+		NakBaseDelay: time.Second, NakMaxDelay: 10 * time.Second,
+	})
+	tests := []struct {
+		delivered uint64
+		want      time.Duration
+	}{
+		{1, time.Second},
+		{2, 2 * time.Second},
+		{3, 4 * time.Second},
+		{4, 8 * time.Second},
+		{5, 10 * time.Second},
+		{60, 10 * time.Second}, // far past the cap: no overflow
+	}
+	for _, tc := range tests {
+		if got := c.nakDelay(tc.delivered); got != tc.want {
+			t.Errorf("nakDelay(%d) = %s, want %s", tc.delivered, got, tc.want)
+		}
+	}
+}
+
+// TestLimitsValidate is a table test of the checks Run makes on the limits,
+func TestLimitsValidate(t *testing.T) {
+	ok := Limits{BackOff: []time.Duration{time.Second}, NakBaseDelay: time.Millisecond, NakMaxDelay: time.Second}
+	tests := []struct {
+		name    string
+		mutate  func(l *Limits)
+		wantErr bool
+	}{
+		{"valid", func(l *Limits) {}, false},
+		{"defaults", func(l *Limits) { *l = DefaultLimits() }, false},
+		{"empty backoff", func(l *Limits) { l.BackOff = nil }, false},
+		{"zero base delay", func(l *Limits) { l.NakBaseDelay = 0 }, true},
+		{"cap below base", func(l *Limits) { l.NakMaxDelay = time.Microsecond }, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			l := ok
+			tc.mutate(&l)
+			if err := l.validate(); (err != nil) != tc.wantErr {
+				t.Fatalf("validate() = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// captureLogger returns a logger that writes into the returned buffer, so a test
+// can read what the consumer logged.
+func captureLogger() (*slog.Logger, *syncBuf) {
+	b := &syncBuf{}
+	return slog.New(slog.NewTextHandler(b, nil)), b
+}
+
+// syncBuf is a bytes.Buffer safe for the logger and the test to use from
+// different goroutines.
+type syncBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+// Write appends p under the lock.
+func (b *syncBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+// String returns what was written so far.
+func (b *syncBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestHandlePoisonTermsAtOnce is a table test of payloads that can never apply.
+// Each is Termed on the first delivery with the dead-letter error log, is never
+// Naked, and leaves no inbox row. The pool is nil-safe here because validation
+// runs before any transaction.
+func TestHandlePoisonTermsAtOnce(t *testing.T) {
+	good := makeEvent(ClaimID{1}, "bill", claims.StatusPaid, 800)
+	mutate := func(f func(e *claims.ClaimEvent)) []byte {
+		e := good
+		f(&e)
+		return eventBody(t, e)
+	}
+	tests := []struct {
+		name    string
+		subject string
+		body    []byte
+	}{
+		{"not json", claims.TopicClaimPaid, []byte("{not json")},
+		{"claim id not a uuid", claims.TopicClaimPaid, mutate(func(e *claims.ClaimEvent) { e.ClaimID = "nope" })},
+		{"bad service date", claims.TopicClaimPaid, mutate(func(e *claims.ClaimEvent) { e.ServiceDate = "03/01/2026" })},
+		{"empty member", claims.TopicClaimPaid, mutate(func(e *claims.ClaimEvent) { e.MemberID = "" })},
+		{"status mismatch", claims.TopicClaimPaid, mutate(func(e *claims.ClaimEvent) { e.Status = claims.StatusReversed })},
+		{"unknown status", claims.TopicClaimReversed, mutate(func(e *claims.ClaimEvent) { e.Status = "weird" })},
+		{"negative plan paid", claims.TopicClaimPaid, mutate(func(e *claims.ClaimEvent) { e.PlanPaid = -1 })},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := consumerPool(t)
+			logger, logs := captureLogger()
+			c := NewConsumer(pool, nil, "CLAIMS", "remittance-test", logger)
+			eventID := mustNewClaimID(t).String()
+
+			msg := newMsg(eventID, tc.subject, tc.body)
+			msg.delivered = 1
+			if err := c.Handle(context.Background(), msg); err == nil {
+				t.Fatal("Handle returned nil for a poison payload")
+			}
+			if msg.termed != 1 || msg.naked != 0 || msg.acked != 0 {
+				t.Fatalf("termed %d naked %d acked %d, want 1 0 0", msg.termed, msg.naked, msg.acked)
+			}
+			out := logs.String()
+			for _, want := range []string{"level=ERROR", "dead-lettered", "subject=" + tc.subject, "stream_seq=42", "event_id=" + eventID, "deliveries=1", "err="} {
+				if !strings.Contains(out, want) {
+					t.Errorf("log %q is missing %q", out, want)
+				}
+			}
+			if n := inboxRows(t, pool, "remittance-test"); n != 0 {
+				t.Fatalf("inbox rows = %d, want 0", n)
+			}
+		})
+	}
+}
+
+// TestHandleTransientNeverGivesUp makes the database unreachable, so Begin fails
+// after the payload passed validation. That is a transient failure: every
+// delivery, including the 50th, is Naked with a delay that grows and then stays
+// at the cap, and is never Termed and never logged as dead-lettered (S6).
+func TestHandleTransientNeverGivesUp(t *testing.T) {
+	// A pool to a closed port: it builds lazily and every Begin fails.
+	pool, err := pgxpool.New(context.Background(), "postgres://postgres@127.0.0.1:1/none?sslmode=disable&connect_timeout=1")
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	logger, logs := captureLogger()
+	c := NewConsumer(pool, nil, "CLAIMS", "remittance-test", logger).WithLimits(Limits{
+		NakBaseDelay: time.Second, NakMaxDelay: 8 * time.Second,
+	})
+	eventID := mustNewClaimID(t).String()
+	body := eventBody(t, makeEvent(mustNewClaimID(t), "bill", claims.StatusPaid, 800))
+
+	var prev time.Duration
+	for _, n := range []uint64{1, 2, 3, 4, 5, 20, 50, 1000} {
+		msg := newMsg(eventID, claims.TopicClaimPaid, body)
+		msg.delivered = n
+		if err := c.Handle(context.Background(), msg); err == nil {
+			t.Fatalf("delivery %d: Handle returned nil with the database down", n)
+		}
+		if msg.termed != 0 || msg.acked != 0 || msg.naked != 1 || len(msg.delays) != 1 {
+			t.Fatalf("delivery %d: termed %d acked %d naked %d, want one delayed nak", n, msg.termed, msg.acked, msg.naked)
+		}
+		d := msg.delays[0]
+		if d < prev || d > 8*time.Second {
+			t.Fatalf("delivery %d: delay %s after %s, want non-decreasing and <= 8s", n, d, prev)
+		}
+		prev = d
+	}
+	if prev != 8*time.Second {
+		t.Fatalf("final delay = %s, want the 8s cap", prev)
+	}
+	if strings.Contains(logs.String(), "dead-lettered") {
+		t.Fatal("a transient failure was logged as dead-lettered")
 	}
 }
 
@@ -551,4 +743,112 @@ func inboxRowsFor(t *testing.T, pool *pgxpool.Pool, consumer string, eventIDs ..
 		t.Fatalf("count inbox rows: %v", err)
 	}
 	return n
+}
+
+// TestConsumerPoisonMessageNATS runs the real pull loop against a poison message
+// (a payload that is not JSON). It must be delivered exactly once and Termed with
+// a dead-letter log line, with nothing pending afterwards, even though the
+// consumer has no MaxDeliver. The message is removed from the shared stream at
+// the end.
+func TestConsumerPoisonMessageNATS(t *testing.T) {
+	url := os.Getenv("SIGNA_TEST_NATS_URL")
+	if url == "" {
+		t.Skip("set SIGNA_TEST_NATS_URL to run this test")
+	}
+	pool := consumerPool(t)
+	ctx := context.Background()
+
+	nc, err := nats.Connect(url)
+	if err != nil {
+		t.Fatalf("connect to NATS at %s: %v", url, err)
+	}
+	t.Cleanup(nc.Close)
+	js, err := jetstream.New(nc)
+	if err != nil {
+		t.Fatalf("jetstream.New: %v", err)
+	}
+
+	// Share the stream that owns the claims subjects, as TestConsumerRunNATS does.
+	stream, err := js.StreamNameBySubject(ctx, "claims.claim.paid")
+	if err != nil {
+		stream = "CLAIMS"
+		if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
+			Name:       stream,
+			Subjects:   []string{"claims.>"},
+			Storage:    jetstream.FileStorage,
+			Duplicates: 2 * time.Minute,
+		}); err != nil {
+			t.Fatalf("create stream %s: %v", stream, err)
+		}
+	}
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		t.Fatalf("random suffix: %v", err)
+	}
+	durable := "remittance_poison_" + hex.EncodeToString(b[:])
+	t.Cleanup(func() { _ = js.DeleteConsumer(context.Background(), stream, durable) })
+
+	// The payload is not JSON, so ApplyClaimEvent fails on every delivery. The
+	// message id is a valid uuid, so Handle does not Term it as unidentifiable.
+	eventID := mustNewClaimID(t).String()
+	// It is published with js.PublishMsg, not the outbox sink, because the test
+	// needs the stream sequence from the PubAck to delete the message afterwards.
+	pub := nats.NewMsg(claims.TopicClaimPaid)
+	pub.Header.Set("Nats-Msg-Id", eventID)
+	pub.Data = []byte("{not json")
+	ack, err := js.PublishMsg(ctx, pub)
+	if err != nil {
+		t.Fatalf("publish poison message: %v", err)
+	}
+	t.Cleanup(func() {
+		if st, err := js.Stream(context.Background(), stream); err == nil {
+			_ = st.DeleteMsg(context.Background(), ack.Sequence)
+		}
+	})
+
+	logger, logs := captureLogger()
+	limits := Limits{
+		BackOff:      []time.Duration{300 * time.Millisecond, 600 * time.Millisecond},
+		NakBaseDelay: 50 * time.Millisecond,
+		NakMaxDelay:  200 * time.Millisecond,
+	}
+	c := NewConsumer(pool, js, stream, durable, logger).WithLimits(limits)
+
+	runCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	if err := c.Run(runCtx, 10); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Run returned %v, want context deadline exceeded", err)
+	}
+
+	out := logs.String()
+	if n := strings.Count(out, "message not applied"); n != 1 {
+		t.Errorf("deliveries = %d, want exactly 1\n%s", n, out)
+	}
+	if n := strings.Count(out, "dead-lettered"); n != 1 {
+		t.Errorf("dead-letter log lines = %d, want 1\n%s", n, out)
+	}
+	if !strings.Contains(out, "event_id="+eventID) {
+		t.Errorf("dead-letter log does not name event %s\n%s", eventID, out)
+	}
+
+	cons, err := js.Consumer(ctx, stream, durable)
+	if err != nil {
+		t.Fatalf("consumer lookup: %v", err)
+	}
+	info, err := cons.Info(ctx)
+	if err != nil {
+		t.Fatalf("consumer info: %v", err)
+	}
+	if info.NumAckPending != 0 {
+		t.Errorf("ack pending = %d, want 0 after Term", info.NumAckPending)
+	}
+	if info.Config.MaxDeliver > 0 {
+		t.Errorf("server MaxDeliver = %d, want unlimited", info.Config.MaxDeliver)
+	}
+	if len(info.Config.BackOff) != 2 {
+		t.Errorf("server BackOff = %v, want the 2 configured intervals", info.Config.BackOff)
+	}
+	if n := inboxRowsFor(t, pool, durable, eventID); n != 0 {
+		t.Errorf("inbox rows for poison event = %d, want 0", n)
+	}
 }

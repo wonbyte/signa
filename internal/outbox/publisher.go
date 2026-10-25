@@ -8,6 +8,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/wonbyte/signa/internal/health"
 )
 
 // defaultBatch is used when NewPublisher gets a batch size of zero or less.
@@ -44,6 +46,19 @@ type Publisher struct {
 
 	// logger receives warnings when a publish fails.
 	logger *slog.Logger
+
+	// beat is the liveness heartbeat of Run. Nil means no heartbeat
+	// (health.Heartbeat.Beat is nil-safe).
+	beat *health.Heartbeat
+}
+
+// WithHeartbeat makes Run beat h once per pass and returns p, so it chains
+// after NewPublisher. The service's liveness probe fails when the beats stop,
+// which is how a publisher stuck on a hung broker call gets restarted (S6
+// assumes the publisher keeps running). Call it before Run.
+func (p *Publisher) WithHeartbeat(h *health.Heartbeat) *Publisher {
+	p.beat = h
+	return p
 }
 
 // NewPublisher returns a publisher that reads from pool and sends to sink,
@@ -246,6 +261,9 @@ func (p *Publisher) Run(ctx context.Context, interval time.Duration) error {
 			// but that is the normal shutdown path, so it is not logged here.
 			p.logger.WarnContext(ctx, "outbox publish run failed", "err", err)
 		}
+		// A pass ended, failed or not: the loop is turning. A pass that hangs
+		// never gets here, and the heartbeat goes stale.
+		p.beat.Beat()
 
 		// Waiting in select lets shutdown interrupt the wait right away. Checking
 		// ctx.Done() only at the top of the loop would delay shutdown by a full

@@ -205,9 +205,22 @@ func (s *Service) Bill(ctx context.Context, idemKey string, req BillRequest) (Re
 	serviceDate := dateOnly(req.ServiceDate)
 	hash := billHash(req.MemberID, req.NDC, req.Quantity, serviceDate, req.IngredientCost)
 
-	return s.runOperation(ctx, "bill", idemKey, hash, func(tx pgx.Tx) (Result, error) {
-		return billWork(ctx, tx, idemKey, req, serviceDate)
-	})
+	// Two attempts at most. The first can lose a race on claims_bill_key_idx when
+	// the idempotency row was swept and a second request with the same key runs
+	// at the same moment (see errBillKeyRace). The loser rolled back, so the
+	// second attempt finds the winner's committed claim and replays it. A second
+	// race is not possible: the winner's row is committed by then.
+	var res Result
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		res, err = s.runOperation(ctx, "bill", idemKey, hash, func(tx pgx.Tx) (Result, bool, error) {
+			return billWork(ctx, tx, idemKey, req, serviceDate)
+		})
+		if !errors.Is(err, errBillKeyRace) {
+			break
+		}
+	}
+	return res, err
 }
 
 // Reverse runs B2: it cancels the paid claim id. idemKey is the client
@@ -234,7 +247,7 @@ func (s *Service) Reverse(ctx context.Context, idemKey string, id ClaimID) (Resu
 	// be used to bill and then reverse.
 	hash := idempotency.HashRequest([]byte("reverse"), id[:])
 
-	return s.runOperation(ctx, "reverse", idemKey, hash, func(tx pgx.Tx) (Result, error) {
+	return s.runOperation(ctx, "reverse", idemKey, hash, func(tx pgx.Tx) (Result, bool, error) {
 		return reverseWork(ctx, tx, idemKey, id)
 	})
 }
@@ -283,7 +296,20 @@ func billHash(memberID, ndc string, quantity int32, serviceDate time.Time, cost 
 }
 
 // billWork is the body of Bill, run inside the transaction after the key is
-// claimed. serviceDate is already normalized to UTC midnight.
+// claimed. serviceDate is already normalized to UTC midnight. The bool result is
+// true when the Result is new work whose event must be published; it is false for
+// a Result that only reports an earlier claim.
+//
+// Durable half of S1. The idempotency row is gone after key-ttl, but claims.bill_key
+// is not, and claims_bill_key_idx makes it unique. So, on a key with no stored
+// reply, billWork first looks for a claim with bill_key = idemKey. If one exists
+// the request is a retry whose key row was swept (the checkout saga re-sends
+// "<checkout id>:bill" to pin the outcome of a lost reply, possibly days later).
+// billWork then does no new work and publishes no event: it answers with that
+// claim (paid or reversed: ok; rejected: rejected with the stored reason), and
+// runOperation stores the reply under the key as usual. Without this, the retry
+// would bill again, hit duplicate_fill against its own earlier paid claim, and
+// the saga would reverse the rejected row while the first claim stayed paid.
 //
 // The member row is locked FOR SHARE before the eligibility check, so the
 // coverage the check reads cannot change before the claim row is written (C2).
@@ -291,11 +317,31 @@ func billHash(memberID, ndc string, quantity int32, serviceDate time.Time, cost 
 // other.
 //
 // A member that does not exist cannot have a claim row, because claims.member_id
-// is a foreign key to members. That refusal returns Claim nil and writes nothing.
-func billWork(ctx context.Context, tx pgx.Tx, idemKey string, req BillRequest, serviceDate time.Time) (Result, error) {
+// is a foreign key to members. That refusal returns Claim nil and writes nothing,
+// so it has no bill_key row to find and is decided again after the key expires.
+func billWork(ctx context.Context, tx pgx.Tx, idemKey string, req BillRequest, serviceDate time.Time) (Result, bool, error) {
+	prior, err := findClaimByBillKey(ctx, tx, idemKey)
+	if err != nil {
+		return Result{}, false, fmt.Errorf("claims.Service.Bill: look up bill key: %w", err)
+	}
+	if prior != nil {
+		// The same key must mean the same request. The idempotency hash proves that
+		// while the key row lives; after the sweep the claim row is the only record,
+		// so compare its fields. A different request is a client bug (S1).
+		if prior.MemberID != req.MemberID || prior.NDC != req.NDC || prior.Quantity != req.Quantity ||
+			!dateOnly(prior.ServiceDate).Equal(serviceDate) || prior.IngredientCost != req.IngredientCost {
+			return Result{}, false, fmt.Errorf("claims.Service.Bill: key %q: %w", idemKey, idempotency.ErrRequestMismatch)
+		}
+		if prior.Status == StatusRejected {
+			return Result{Claim: prior, Rejected: true, Reason: prior.RejectReason}, false, nil
+		}
+		// paid, or reversed since: the Bill itself succeeded, so the reply is ok.
+		return Result{Claim: prior}, false, nil
+	}
+
 	m, err := lockMember(ctx, tx, req.MemberID)
 	if err != nil {
-		return Result{}, fmt.Errorf("claims.Service.Bill: lock member: %w", err)
+		return Result{}, false, fmt.Errorf("claims.Service.Bill: lock member: %w", err)
 	}
 
 	// Decide eligibility on the locked row (C2). A nil member means the id is
@@ -303,15 +349,15 @@ func billWork(ctx context.Context, tx pgx.Tx, idemKey string, req BillRequest, s
 	el := evaluateEligibility(m, serviceDate)
 	if !el.Covered {
 		if m == nil {
-			return Result{Rejected: true, Reason: el.Reason}, nil
+			return Result{Rejected: true, Reason: el.Reason}, true, nil
 		}
 		// C2: the refusal is recorded as a rejected row, so the attempt is
 		// visible. The DB CHECKs force the amounts to zero (C3).
 		row, err := insertRejected(ctx, tx, idemKey, req, serviceDate, el.Reason)
 		if err != nil {
-			return Result{}, fmt.Errorf("claims.Service.Bill: insert rejected claim: %w", err)
+			return Result{}, false, billInsertError("insert rejected claim", err)
 		}
-		return Result{Claim: row, Rejected: true, Reason: el.Reason}, nil
+		return Result{Claim: row, Rejected: true, Reason: el.Reason}, true, nil
 	}
 
 	// C1: the patient pays up to the copay, the plan pays the rest. Both are
@@ -321,8 +367,10 @@ func billWork(ctx context.Context, tx pgx.Tx, idemKey string, req BillRequest, s
 
 	id, err := NewClaimID()
 	if err != nil {
-		return Result{}, fmt.Errorf("claims.Service.Bill: new id: %w", err)
+		return Result{}, false, fmt.Errorf("claims.Service.Bill: new id: %w", err)
 	}
+	// BillKey is the request's own key on every insert path, including the
+	// rejected rows below, so claims_bill_key_idx can find any outcome of this key.
 	paid := &Claim{
 		ID:             id,
 		MemberID:       req.MemberID,
@@ -338,21 +386,60 @@ func billWork(ctx context.Context, tx pgx.Tx, idemKey string, req BillRequest, s
 
 	row, err := insertPaidInSavepoint(ctx, tx, paid)
 	if err == nil {
-		return Result{Claim: row}, nil
+		return Result{Claim: row}, true, nil
 	}
 	if !isDuplicateFill(err) {
-		return Result{}, fmt.Errorf("claims.Service.Bill: insert paid claim: %w", err)
+		return Result{}, false, billInsertError("insert paid claim", err)
 	}
 
 	// C4: a paid claim for this fill already exists. The savepoint rolled back the
 	// failed insert, so tx is usable again. The attempt is recorded as a rejected
-	// row, so the duplicate is visible in the table and in the reply.
+	// row, so the duplicate is visible in the table and in the reply. Its bill_key
+	// is again the request's key, so a late retry finds this rejected row.
 	row, err = insertRejected(ctx, tx, idemKey, req, serviceDate, reasonDuplicateFill)
 	if err != nil {
-		return Result{}, fmt.Errorf("claims.Service.Bill: insert duplicate claim: %w", err)
+		return Result{}, false, billInsertError("insert duplicate claim", err)
 	}
-	return Result{Claim: row, Rejected: true, Reason: reasonDuplicateFill}, nil
+	return Result{Claim: row, Rejected: true, Reason: reasonDuplicateFill}, true, nil
 }
+
+// errBillKeyRace means an insert into claims lost a race on claims_bill_key_idx:
+// another transaction committed a claim with the same bill_key after this one
+// looked and found none. It can only happen when the idempotency row for the key
+// was swept and two requests with that key ran together. Bill retries the
+// transaction once, and the retry replays the winner's claim.
+var errBillKeyRace = errors.New("claims: bill key already has a claim")
+
+// billInsertError wraps err from an insert in billWork. A unique violation on
+// claims_bill_key_idx becomes errBillKeyRace so Bill can retry; any other error
+// is a plain failure. what names the insert for the message.
+func billInsertError(what string, err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "claims_bill_key_idx" {
+		return fmt.Errorf("claims.Service.Bill: %s: %w", what, errBillKeyRace)
+	}
+	return fmt.Errorf("claims.Service.Bill: %s: %w", what, err)
+}
+
+// findClaimByBillKey returns the claim whose bill_key is key, or (nil, nil) when
+// there is none. The unique index claims_bill_key_idx means there is at most one.
+func findClaimByBillKey(ctx context.Context, tx pgx.Tx, key string) (*Claim, error) {
+	c, err := scanClaim(tx.QueryRow(ctx, selectClaimByBillKeySQL, key))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("claims.findClaimByBillKey: %w", err)
+	}
+	return c, nil
+}
+
+// selectClaimByBillKeySQL reads the claim that a Bill key produced. It runs in the
+// Bill transaction under READ COMMITTED, so it sees any claim committed before
+// the statement starts.
+const selectClaimByBillKeySQL = `SELECT ` + selectClaimColumns + `
+  FROM claims
+ WHERE bill_key = $1`
 
 // insertRejected writes a rejected claim row for a Bill that was refused for
 // reason. The row gets a fresh id, because the attempt is a new claim record that
@@ -382,39 +469,39 @@ func insertRejected(ctx context.Context, tx pgx.Tx, idemKey string, req BillRequ
 // therefore run one after the other, and the second one sees the reversed status
 // and gets wrong_status. This is the same guard as the status check in the UPDATE
 // WHERE clause, applied on the locked row (C3).
-func reverseWork(ctx context.Context, tx pgx.Tx, idemKey string, id ClaimID) (Result, error) {
+func reverseWork(ctx context.Context, tx pgx.Tx, idemKey string, id ClaimID) (Result, bool, error) {
 	c, err := lockClaim(ctx, tx, id)
 	if err != nil {
 		if errors.Is(err, ErrClaimNotFound) {
-			return Result{Rejected: true, Reason: reasonNotFound}, nil
+			return Result{Rejected: true, Reason: reasonNotFound}, true, nil
 		}
-		return Result{}, fmt.Errorf("claims.Service.Reverse: lock claim: %w", err)
+		return Result{}, false, fmt.Errorf("claims.Service.Reverse: lock claim: %w", err)
 	}
 
 	// C3: only a paid claim can be reversed. A reversed or rejected claim owes
 	// nothing and is left as it is. The current row is returned as the answer.
 	if c.Status != StatusPaid {
-		return Result{Claim: c, Rejected: true, Reason: reasonWrongStatus}, nil
+		return Result{Claim: c, Rejected: true, Reason: reasonWrongStatus}, true, nil
 	}
 
 	tag, err := tx.Exec(ctx, reverseSQL, [16]byte(id), idemKey)
 	if err != nil {
-		return Result{}, fmt.Errorf("claims.Service.Reverse: update: %w", err)
+		return Result{}, false, fmt.Errorf("claims.Service.Reverse: update: %w", err)
 	}
 	// The row is locked and was paid when read, so the UPDATE must match it. Any
 	// other count means the lock or the guard is broken, and that is an error,
 	// not a silent no-op.
 	if n := tag.RowsAffected(); n != 1 {
-		return Result{}, fmt.Errorf("claims.Service.Reverse: expected 1 row updated, got %d", n)
+		return Result{}, false, fmt.Errorf("claims.Service.Reverse: expected 1 row updated, got %d", n)
 	}
 
 	// Read the row back inside the same transaction, so the Result shows the
 	// reversed_at that Postgres stored, not a value guessed in Go.
 	updated, err := GetClaim(ctx, tx, id)
 	if err != nil {
-		return Result{}, fmt.Errorf("claims.Service.Reverse: reload claim: %w", err)
+		return Result{}, false, fmt.Errorf("claims.Service.Reverse: reload claim: %w", err)
 	}
-	return Result{Claim: updated}, nil
+	return Result{Claim: updated}, true, nil
 }
 
 // insertClaim writes one claim row inside tx and returns the stored row. Empty
@@ -591,78 +678,31 @@ func enqueueClaimEvent(ctx context.Context, tx pgx.Tx, topic, op, idemKey string
 // stores the Result and commits. Every path rolls the transaction back unless it
 // commits.
 //
-// work receives the open transaction and returns the Result to store. A returned
+// work receives the open transaction and returns the Result to store, and whether
+// the Result is new work whose event must be published. A returned
 // Go error rolls back the whole transaction, so the key claim is undone too and a
 // later retry can run the work again. A returned rejection is a normal Result and
 // is committed, so a retry gets the same refusal.
 //
 // hash is the request hash that Claim compares with the stored one. A key reused
 // for a different request gives idempotency.ErrRequestMismatch.
-func (s *Service) runOperation(ctx context.Context, op string, idemKey string, hash []byte, work func(tx pgx.Tx) (Result, error)) (Result, error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return Result{}, fmt.Errorf("claims.Service: begin: %w", err)
-	}
-	// Rollback is deferred on every path. After a successful Commit it returns
-	// ErrTxClosed, which is ignored, so the defer is always safe.
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	// Claim the key first (S1). The claim is in the same transaction as the work,
-	// so if the work fails and rolls back, the claim goes too.
-	outcome, err := idempotency.Claim(ctx, tx, idemKey, hash, s.keyTTL)
-	if err != nil {
-		return Result{}, fmt.Errorf("claims.Service: claim: %w", err)
-	}
-	if outcome != nil {
-		// The key already finished. Return the stored Result and do no work. The
-		// event was written when the key first ran, so a retry cannot publish it
-		// twice.
-		return decodeResult(outcome.Response)
-	}
-
-	res, err := work(tx)
-	if err != nil {
-		return Result{}, err
-	}
-
-	// The event is in the same transaction as the change (design fact 3). Only
-	// the operations that changed a row, or wrote a rejected row, publish.
-	if topic := eventTopic(op, res); topic != "" {
-		if err := enqueueClaimEvent(ctx, tx, topic, op, idemKey, res.Claim); err != nil {
-			return Result{}, fmt.Errorf("claims.Service: %w", err)
+func (s *Service) runOperation(ctx context.Context, op string, idemKey string, hash []byte, work func(tx pgx.Tx) (Result, bool, error)) (Result, error) {
+	// idempotency.Run is the shared shell: claim the key, run work, store the
+	// reply, commit, all in one transaction (S1, design facts 1 and 2). The
+	// part that is claims' own is the event: a call that changed a row, or
+	// wrote a rejected row, enqueues its claims event in the same transaction
+	// (design fact 3). A replayed key never reaches this function, so a retry
+	// cannot publish twice.
+	return idempotency.Run(ctx, s.pool, idemKey, hash, s.keyTTL, func(tx pgx.Tx) (Result, bool, error) {
+		res, publish, err := work(tx)
+		if err != nil {
+			return Result{}, false, err
 		}
-	}
-
-	// Store the Result under the key before commit (design fact 1). A rejection
-	// is stored with StatusRejected, so the stored row says what happened.
-	body, err := json.Marshal(res)
-	if err != nil {
-		return Result{}, fmt.Errorf("claims.Service: encode result: %w", err)
-	}
-	status := idempotency.StatusOK
-	if res.Rejected {
-		status = idempotency.StatusRejected
-	}
-	if err := idempotency.Finish(ctx, tx, idemKey, idempotency.Outcome{Status: status, Response: body}); err != nil {
-		return Result{}, fmt.Errorf("claims.Service: finish key: %w", err)
-	}
-
-	// One commit makes the claim row, the event and the stored reply visible
-	// together (design fact 1).
-	if err := tx.Commit(ctx); err != nil {
-		return Result{}, fmt.Errorf("claims.Service: commit: %w", err)
-	}
-	return res, nil
-}
-
-// decodeResult turns the bytes stored under a finished key back into a Result. It
-// fails when the bytes are missing or are not valid JSON. Neither can happen for a
-// row this package wrote, so an error here means the row was changed outside the
-// code.
-func decodeResult(raw []byte) (Result, error) {
-	var res Result
-	if err := json.Unmarshal(raw, &res); err != nil {
-		return Result{}, fmt.Errorf("claims.Service: decode stored result: %w", err)
-	}
-	return res, nil
+		if topic := eventTopic(op, res); publish && topic != "" {
+			if err := enqueueClaimEvent(ctx, tx, topic, op, idemKey, res.Claim); err != nil {
+				return Result{}, false, fmt.Errorf("claims.Service: %w", err)
+			}
+		}
+		return res, res.Rejected, nil
+	})
 }

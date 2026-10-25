@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/wonbyte/signa/internal/health"
 	"github.com/wonbyte/signa/internal/outbox"
 )
 
@@ -38,6 +39,58 @@ import (
 // message. It is longer than a normal apply, so a slow transaction is not
 // redelivered while it is still running.
 const consumerAckWait = 30 * time.Second
+
+// DefaultNakBaseDelay is the Nak delay after the first failed delivery. The
+// delay doubles with each further delivery (see nakDelay).
+const DefaultNakBaseDelay = time.Second
+
+// DefaultNakMaxDelay caps the Nak delay. A transient failure such as a database
+// outage is retried at this pace for as long as it lasts, with no delivery cap,
+// because S6 requires every committed event to be applied eventually.
+const DefaultNakMaxDelay = 30 * time.Second
+
+// DefaultBackOff returns the server-side redelivery intervals for a message that
+// was delivered but neither acked nor naked (a crashed or hung handler). The
+// server uses BackOff instead of AckWait for those; the last interval repeats.
+// A Nak with a delay does not use it; Handle sets that delay itself. The slice is
+// a copy, so a caller may change it.
+func DefaultBackOff() []time.Duration {
+	return []time.Duration{consumerAckWait, 2 * time.Minute, 10 * time.Minute}
+}
+
+// Limits tunes the redelivery of a message that failed for a transient reason.
+// There is deliberately no delivery cap: MaxDeliver is not set on the consumer,
+// because a cap would eventually drop a real event after a long outage and break
+// S6. Only a poison payload (see ParseClaimEvent) is ever dropped.
+// NewConsumer starts with the Default* values; WithLimits replaces them, which
+// tests use to keep delays short.
+type Limits struct {
+	// BackOff is the server redelivery schedule for unacknowledged messages. It may
+	// be empty, in which case AckWait alone applies.
+	BackOff []time.Duration
+	// NakBaseDelay is the Nak delay after the first failed delivery. The delay
+	// doubles for each later delivery, up to NakMaxDelay.
+	NakBaseDelay time.Duration
+	// NakMaxDelay is the largest Nak delay.
+	NakMaxDelay time.Duration
+}
+
+// DefaultLimits returns the production redelivery limits.
+func DefaultLimits() Limits {
+	return Limits{
+		BackOff:      DefaultBackOff(),
+		NakBaseDelay: DefaultNakBaseDelay,
+		NakMaxDelay:  DefaultNakMaxDelay,
+	}
+}
+
+// validate reports a Limits value the delay math cannot use.
+func (l Limits) validate() error {
+	if l.NakBaseDelay <= 0 || l.NakMaxDelay < l.NakBaseDelay {
+		return fmt.Errorf("need 0 < NakBaseDelay <= NakMaxDelay, got %s and %s", l.NakBaseDelay, l.NakMaxDelay)
+	}
+	return nil
+}
 
 // consumerFilter is the subject filter of the consumer. It matches every claims
 // event (claims.claim.paid, claims.claim.rejected, claims.claim.reversed, and any
@@ -66,6 +119,21 @@ type Consumer struct {
 	name string
 	// logger receives the warnings the consumer writes. It is never nil.
 	logger *slog.Logger
+	// limits bound the redelivery of a failing message. Never the zero value
+	// after NewConsumer.
+	limits Limits
+
+	// beat is the liveness heartbeat of Run. Nil means no heartbeat.
+	beat *health.Heartbeat
+}
+
+// WithHeartbeat makes Run beat h once per fetch cycle and returns c. An idle
+// stream still beats, because each Fetch returns after fetchWait with or
+// without messages. S6 assumes the consumer keeps running; the liveness probe
+// that watches h restarts a consumer stuck on a hung call. Call it before Run.
+func (c *Consumer) WithHeartbeat(h *health.Heartbeat) *Consumer {
+	c.beat = h
+	return c
 }
 
 // NewConsumer returns a Consumer that reads stream through js and applies the
@@ -75,7 +143,15 @@ func NewConsumer(pool *pgxpool.Pool, js jetstream.JetStream, stream, name string
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Consumer{pool: pool, js: js, stream: stream, name: name, logger: logger}
+	return &Consumer{pool: pool, js: js, stream: stream, name: name, logger: logger, limits: DefaultLimits()}
+}
+
+// WithLimits replaces the redelivery limits and returns c, so it chains after
+// NewConsumer. Call it before Run or Handle. The limits are checked when Run
+// creates the consumer, so a bad value is reported there.
+func (c *Consumer) WithLimits(l Limits) *Consumer {
+	c.limits = l
+	return c
 }
 
 // Run creates or updates the durable consumer and then pulls batches of up to
@@ -83,8 +159,10 @@ func NewConsumer(pool *pgxpool.Pool, js jetstream.JetStream, stream, name string
 //
 // The consumer config is written with CreateOrUpdate, so a restart reuses the
 // same durable position. Each pull waits up to one second. A message whose
-// Handle fails is Naked by Handle and redelivered later, and the loop keeps
-// going with the rest of the batch, so one bad message does not stop the stream.
+// Handle fails for a transient reason is Naked with a growing delay by Handle and
+// redelivered later, without a limit (S6). A poison message is Terminated by
+// Handle. The loop keeps going with the rest of the batch, so one bad message
+// does not stop the stream.
 //
 // It returns an error when batch is not positive, or when the consumer cannot be
 // created. A Fetch error is logged and retried after a short pause.
@@ -92,15 +170,26 @@ func (c *Consumer) Run(ctx context.Context, batch int) error {
 	if batch <= 0 {
 		return fmt.Errorf("remittance.Consumer.Run: batch must be positive, got %d", batch)
 	}
+	if err := c.limits.validate(); err != nil {
+		return fmt.Errorf("remittance.Consumer.Run: limits: %w", err)
+	}
 
 	// AckExplicitPolicy means every message must be acked or naked. Nothing is
 	// acked implicitly by the pull, so a message that is never handled is
 	// redelivered. AckWait gives a slow apply time before a redelivery.
+	//
+	// MaxDeliver is left unset (unlimited) on purpose. S6 says every committed
+	// event is eventually applied, so a database outage of any length must not
+	// use up a message's deliveries. Poison messages are Terminated by Handle
+	// instead. BackOff spaces out redeliveries of a message that was never acked
+	// or naked, and overrides AckWait for them. It does not apply to a Nak:
+	// Handle delays those itself with NakWithDelay.
 	cons, err := c.js.CreateOrUpdateConsumer(ctx, c.stream, jetstream.ConsumerConfig{
 		Durable:       c.name,
 		FilterSubject: consumerFilter,
 		AckPolicy:     jetstream.AckExplicitPolicy,
 		AckWait:       consumerAckWait,
+		BackOff:       c.limits.BackOff,
 	})
 	if err != nil {
 		return fmt.Errorf("remittance.Consumer.Run: create consumer %s on %s: %w", c.name, c.stream, err)
@@ -112,6 +201,10 @@ func (c *Consumer) Run(ctx context.Context, batch int) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		// One more cycle started: the loop is turning (see WithHeartbeat). A
+		// failed fetch also beats, after its short retry wait: a broker outage is
+		// not a wedged loop, and a restart would not fix it.
+		c.beat.Beat()
 
 		msgs, err := cons.Fetch(batch, jetstream.FetchMaxWait(fetchWait))
 		if err != nil {
@@ -154,10 +247,18 @@ func (c *Consumer) Run(ctx context.Context, batch int) error {
 //     the message is acked and Handle returns nil;
 //   - the effect applies and the commit succeeds: the message is acked and
 //     Handle returns nil;
-//   - any error before the commit (a bad payload, a database error, a failed
-//     commit): the transaction rolls back, the message is Naked for redelivery and
-//     Handle returns the error. No inbox row is kept, so the redelivery is applied
-//     as if it were new (S6).
+//   - a payload that can never apply (bad JSON, bad ids or dates, a status that
+//     does not match the topic, a negative amount; see ParseClaimEvent): checked
+//     before any transaction. The identical bytes would fail on every delivery,
+//     so the message is logged as dead-lettered and Terminated at once, and
+//     Handle returns the error;
+//   - any error after that check (begin, inbox insert, apply SQL, commit): these
+//     are transient, for example the database is down. The transaction rolls
+//     back, the message is Naked with a delay that grows with the delivery count
+//     up to NakMaxDelay (NakWithDelay) and Handle returns the error. No inbox row
+//     is kept, so the redelivery is applied as if it were new. There is no
+//     delivery cap and no Term on this path: S6 requires every committed event to
+//     be applied eventually, so only bytes that can never apply are dropped.
 //
 // The ack after the commit is what makes this safe in both directions. A crash
 // between commit and ack redelivers the message, which then finds the inbox row
@@ -179,9 +280,17 @@ func (c *Consumer) Handle(ctx context.Context, msg jetstream.Msg) error {
 		return nil
 	}
 
+	// Validate the payload before any database work. This is a pure function of the
+	// bytes, so a failure is permanent and the message is dropped. Everything after
+	// this point depends on the database and is retried without limit (S6).
+	proj, perr := ParseClaimEvent(eventID, msg.Subject(), msg.Data())
+	if perr != nil {
+		return c.deadLetter(ctx, msg, eventID, perr)
+	}
+
 	tx, err := c.pool.Begin(ctx)
 	if err != nil {
-		return c.nak(msg, fmt.Errorf("remittance.Consumer.Handle: begin: %w", err))
+		return c.nak(ctx, msg, eventID, fmt.Errorf("remittance.Consumer.Handle: begin: %w", err))
 	}
 	// Rollback is deferred on every path. After a successful Commit it returns
 	// ErrTxClosed, which is ignored, so the defer is always safe.
@@ -191,7 +300,7 @@ func (c *Consumer) Handle(ctx context.Context, msg jetstream.Msg) error {
 	// first delivery gets true back and runs the effect.
 	applied, err := outbox.MarkApplied(ctx, tx, c.name, eventID)
 	if err != nil {
-		return c.nak(msg, fmt.Errorf("remittance.Consumer.Handle: mark applied %s: %w", eventID, err))
+		return c.nak(ctx, msg, eventID, fmt.Errorf("remittance.Consumer.Handle: mark applied %s: %w", eventID, err))
 	}
 	if !applied {
 		// A duplicate delivery. The effect ran on the first delivery, so the empty
@@ -205,13 +314,13 @@ func (c *Consumer) Handle(ctx context.Context, msg jetstream.Msg) error {
 
 	// The first delivery: apply the effect in the same transaction as the inbox
 	// row (design fact 4).
-	if err := ApplyClaimEvent(ctx, tx, eventID, msg.Subject(), msg.Data()); err != nil {
-		return c.nak(msg, fmt.Errorf("remittance.Consumer.Handle: apply %s: %w", eventID, err))
+	if err := proj.apply(ctx, tx); err != nil {
+		return c.nak(ctx, msg, eventID, fmt.Errorf("remittance.Consumer.Handle: apply %s: %w", eventID, err))
 	}
 
 	// Commit makes the inbox row and the effect visible together.
 	if err := tx.Commit(ctx); err != nil {
-		return c.nak(msg, fmt.Errorf("remittance.Consumer.Handle: commit %s: %w", eventID, err))
+		return c.nak(ctx, msg, eventID, fmt.Errorf("remittance.Consumer.Handle: commit %s: %w", eventID, err))
 	}
 
 	// Ack only after the commit, so an ack never outlives a rolled back effect.
@@ -221,13 +330,54 @@ func (c *Consumer) Handle(ctx context.Context, msg jetstream.Msg) error {
 	return nil
 }
 
-// nak asks JetStream to redeliver msg and returns cause, so the caller can write
-// `return c.nak(msg, err)`. If the Nak itself fails, the Nak error is joined to
-// cause, so neither failure is lost. The message is then redelivered after AckWait
-// by the server, which is the same outcome as a Nak that never arrived.
-func (c *Consumer) nak(msg jetstream.Msg, cause error) error {
-	if err := msg.Nak(); err != nil {
+// meta returns the stream sequence and delivery count of msg for logs and delay
+// math. When the metadata cannot be read it reports delivery 1 and sequence 0.
+func meta(msg jetstream.Msg) (streamSeq, delivered uint64) {
+	if md, err := msg.Metadata(); err == nil && md != nil {
+		return md.Sequence.Stream, md.NumDelivered
+	}
+	return 0, 1
+}
+
+// nak handles a transient failure of msg and returns cause, so the caller can
+// write `return c.nak(ctx, msg, id, err)`. It asks JetStream to redeliver the
+// message after nakDelay, a delay that grows with the delivery count up to
+// NakMaxDelay, so an outage is retried at a slow steady pace. It never gives up
+// and never Terms: S6 requires the event to be applied once the database is back.
+// The inbox row was rolled back, so nothing is half applied (S6b). If the Nak
+// itself fails, that error is joined to cause; the server then redelivers after
+// AckWait or BackOff.
+func (c *Consumer) nak(ctx context.Context, msg jetstream.Msg, eventID string, cause error) error {
+	_, delivered := meta(msg)
+	if err := msg.NakWithDelay(c.nakDelay(delivered)); err != nil {
 		return errors.Join(cause, fmt.Errorf("remittance.Consumer: nak: %w", err))
 	}
 	return cause
+}
+
+// deadLetter drops a poison message: it logs an error that says the message is
+// dead-lettered, with the subject, stream sequence, event id, delivery count and
+// error, and Terminates it so the server never redelivers it. Redelivering the
+// same bytes could not succeed. It returns cause, joined with the Term error if
+// Term fails (the server then redelivers, and the next delivery tries again).
+func (c *Consumer) deadLetter(ctx context.Context, msg jetstream.Msg, eventID string, cause error) error {
+	seq, delivered := meta(msg)
+	c.logger.ErrorContext(ctx, "remittance: message dead-lettered, giving up",
+		"consumer", c.name, "subject", msg.Subject(), "stream_seq", seq,
+		"event_id", eventID, "deliveries", delivered, "err", cause)
+	if err := msg.Term(); err != nil {
+		return errors.Join(cause, fmt.Errorf("remittance.Consumer: term dead letter: %w", err))
+	}
+	return cause
+}
+
+// nakDelay returns the Nak delay after the delivery number delivered (1 for the
+// first): NakBaseDelay doubled once per earlier failure, capped at NakMaxDelay.
+// The loop stops at the cap, so the shift cannot overflow.
+func (c *Consumer) nakDelay(delivered uint64) time.Duration {
+	d := c.limits.NakBaseDelay
+	for i := uint64(1); i < delivered && d < c.limits.NakMaxDelay; i++ {
+		d *= 2
+	}
+	return min(d, c.limits.NakMaxDelay)
 }

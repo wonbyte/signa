@@ -689,3 +689,152 @@ func TestClaimsSplitBackstop(t *testing.T) {
 		t.Fatalf("row after refused update: patient=%d plan=%d, want 1000 and 1500", row.PatientPay, row.PlanPaid)
 	}
 }
+
+// TestBillDurableDedupeAfterKeyTTL checks the durable half of S1. Bill runs with
+// key K, the idempotency row for K is deleted (what the TTL sweep does), and Bill
+// runs again with K. The second call must answer with the first claim: same
+// claim id, same outcome, no second claims row, no second outbox event. Before
+// the bill_key lookup, the second call billed again, got duplicate_fill against
+// its own paid claim and returned a new rejected row. The table covers a paid
+// claim, a duplicate_fill rejection (its own rejected row is found by bill_key),
+// an eligibility rejection, and a paid claim that was reversed before the retry.
+func TestBillDurableDedupeAfterKeyTTL(t *testing.T) {
+	tests := []struct {
+		name       string
+		member     string
+		setup      func(t *testing.T, svc *Service) // runs before the first Bill
+		reverse    bool                             // reverse the claim between the two Bills
+		wantReject bool
+		wantReason string
+		wantStatus Status
+	}{
+		{name: "paid", member: "m-active", wantStatus: StatusPaid},
+		{
+			name: "duplicate_fill", member: "m-active",
+			setup: func(t *testing.T, svc *Service) {
+				// A paid claim for the same fill exists, under another key.
+				if _, err := svc.Bill(context.Background(), "first-owner", billReq("m-active", "ndc-1", day(2026, 3, 1), 5000)); err != nil {
+					t.Fatalf("setup Bill: %v", err)
+				}
+			},
+			wantReject: true, wantReason: reasonDuplicateFill, wantStatus: StatusRejected,
+		},
+		{name: "not covered", member: "m-inactive", wantReject: true, wantReason: reasonMemberInactive, wantStatus: StatusRejected},
+		{name: "reversed since", member: "m-active", reverse: true, wantStatus: StatusReversed},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := svcPool(t)
+			seedMembers(t, pool)
+			svc := NewService(pool, time.Hour)
+			ctx := context.Background()
+			if tc.setup != nil {
+				tc.setup(t, svc)
+			}
+			const key = "checkout-1:bill"
+			req := billReq(tc.member, "ndc-1", day(2026, 3, 1), 5000)
+
+			first, err := svc.Bill(ctx, key, req)
+			if err != nil {
+				t.Fatalf("first Bill: %v", err)
+			}
+			if first.Claim == nil || first.Rejected != tc.wantReject {
+				t.Fatalf("first Bill = %+v, want rejected=%v with a claim", first, tc.wantReject)
+			}
+			if tc.reverse {
+				if _, err := svc.Reverse(ctx, "rev-1", first.Claim.ID); err != nil {
+					t.Fatalf("Reverse: %v", err)
+				}
+			}
+			claimsBefore := countRows(t, pool, `SELECT count(*) FROM claims`)
+			eventsBefore := countRows(t, pool, `SELECT count(*) FROM outbox`)
+
+			// The TTL sweep: the key row is gone, the claim row stays.
+			tag, err := pool.Exec(ctx, `DELETE FROM idempotency_keys WHERE key = $1`, key)
+			if err != nil || tag.RowsAffected() != 1 {
+				t.Fatalf("delete key row: %v (rows %d)", err, tag.RowsAffected())
+			}
+
+			again, err := svc.Bill(ctx, key, req)
+			if err != nil {
+				t.Fatalf("second Bill: %v", err)
+			}
+			if again.Claim == nil || again.Claim.ID != first.Claim.ID {
+				t.Fatalf("second Bill claim = %+v, want id %s", again.Claim, first.Claim.ID)
+			}
+			if again.Rejected != tc.wantReject || again.Reason != tc.wantReason || again.Claim.Status != tc.wantStatus {
+				t.Fatalf("second Bill = rejected %v reason %q status %q, want %v %q %q",
+					again.Rejected, again.Reason, again.Claim.Status, tc.wantReject, tc.wantReason, tc.wantStatus)
+			}
+			if n := countRows(t, pool, `SELECT count(*) FROM claims`); n != claimsBefore {
+				t.Fatalf("claims rows = %d, want %d (no new claim)", n, claimsBefore)
+			}
+			if n := countRows(t, pool, `SELECT count(*) FROM outbox`); n != eventsBefore {
+				t.Fatalf("outbox rows = %d, want %d (no new event)", n, eventsBefore)
+			}
+			// The reply is stored under the key again, so a third call is a plain replay.
+			if n := countRows(t, pool, `SELECT count(*) FROM idempotency_keys WHERE key = $1 AND status IN ('ok','rejected')`, key); n != 1 {
+				t.Fatalf("finished key rows = %d, want 1", n)
+			}
+			third, err := svc.Bill(ctx, key, req)
+			if err != nil || third.Claim == nil || third.Claim.ID != first.Claim.ID {
+				t.Fatalf("third Bill = %+v, %v, want the same claim", third, err)
+			}
+		})
+	}
+}
+
+// TestBillKeyReuseAfterTTLMismatch checks that after the key row is swept, the
+// same key sent with a different request is still refused (S1). The idempotency
+// hash is gone, so the service compares the request with the stored claim.
+func TestBillKeyReuseAfterTTLMismatch(t *testing.T) {
+	pool := svcPool(t)
+	seedMembers(t, pool)
+	svc := NewService(pool, time.Hour)
+	ctx := context.Background()
+
+	if _, err := svc.Bill(ctx, "k-mismatch", billReq("m-active", "ndc-1", day(2026, 3, 1), 5000)); err != nil {
+		t.Fatalf("first Bill: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM idempotency_keys WHERE key = 'k-mismatch'`); err != nil {
+		t.Fatalf("delete key: %v", err)
+	}
+	_, err := svc.Bill(ctx, "k-mismatch", billReq("m-active", "ndc-1", day(2026, 3, 1), 6000))
+	if !errors.Is(err, idempotency.ErrRequestMismatch) {
+		t.Fatalf("Bill with a different cost = %v, want ErrRequestMismatch", err)
+	}
+	if n := countRows(t, pool, `SELECT count(*) FROM claims`); n != 1 {
+		t.Fatalf("claims rows = %d, want 1", n)
+	}
+}
+
+// TestBillKeyUniqueIndex checks the database side of the durable dedupe: a second
+// claims row with the same bill_key is refused by claims_bill_key_idx, and
+// billInsertError turns that into errBillKeyRace, which makes Bill retry and
+// replay the winner. Other insert errors are not turned into the race error.
+func TestBillKeyUniqueIndex(t *testing.T) {
+	pool := svcPool(t)
+	seedMembers(t, pool)
+	svc := NewService(pool, time.Hour)
+	ctx := context.Background()
+
+	if _, err := svc.Bill(ctx, "k-unique", billReq("m-active", "ndc-1", day(2026, 3, 1), 5000)); err != nil {
+		t.Fatalf("Bill: %v", err)
+	}
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	_, err = insertRejected(ctx, tx, "k-unique", billReq("m-active", "ndc-1", day(2026, 3, 1), 5000), day(2026, 3, 1), reasonDuplicateFill)
+	if err == nil {
+		t.Fatal("second claim with the same bill_key was accepted")
+	}
+	if got := billInsertError("insert", err); !errors.Is(got, errBillKeyRace) {
+		t.Fatalf("billInsertError = %v, want errBillKeyRace", got)
+	}
+	if got := billInsertError("insert", errors.New("other")); errors.Is(got, errBillKeyRace) {
+		t.Fatalf("billInsertError(other) = %v, must not be errBillKeyRace", got)
+	}
+}

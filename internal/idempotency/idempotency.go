@@ -32,7 +32,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/wonbyte/signa/internal/dbtx"
 )
 
 // Status is the state of an idempotency key as stored in the status column.
@@ -80,20 +81,11 @@ var (
 	ErrNotClaimed = errors.New("idempotency: key was not claimed in this transaction")
 )
 
-// DBTX is the subset of pgx operations that the read and sweep helpers need.
-// Both *pgxpool.Pool and pgx.Tx satisfy it, so a helper can take either one.
-// The signatures match pgx v5, which is why the methods are declared here
-// instead of using pgx.Tx, which would force a transaction.
-type DBTX interface {
-	// Exec runs a statement that returns no rows and reports its command tag.
-	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
-
-	// Query runs a statement that returns rows. The caller must close them.
-	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
-
-	// QueryRow runs a statement that returns at most one row.
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
-}
+// DBTX is the pgx surface shared by *pgxpool.Pool, *pgx.Conn and pgx.Tx, so
+// one helper serves a pool or a transaction. It is an alias of dbtx.DBTX, the
+// single definition, kept under this name so callers of this package do not
+// change.
+type DBTX = dbtx.DBTX
 
 // insertClaimSQL takes ownership of a key by inserting an in_progress row.
 //

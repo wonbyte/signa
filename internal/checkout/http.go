@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/trace"
@@ -55,6 +56,19 @@ type Handler struct {
 	// defaultTimeout is the saga deadline (CreateRequest.Timeout) and also the
 	// bound on one kick. A saga still running past it is compensated.
 	defaultTimeout time.Duration
+
+	// kickMu guards kickCtx, kicksClosed and the Add calls on kicks, so that
+	// WaitKicks never races with a new kick starting.
+	kickMu sync.Mutex
+	// kickCtx is the parent context of every kick. It is the process run
+	// context (BindKicks), so a shutdown cancels kicks in flight. It is
+	// context.Background until BindKicks is called.
+	kickCtx context.Context
+	// kicksClosed is set by WaitKicks. After it, no new kick starts; the
+	// runner picks those checkouts up after the restart.
+	kicksClosed bool
+	// kicks counts the kick goroutines still running.
+	kicks sync.WaitGroup
 }
 
 // NewHandler returns a Handler backed by store. kick may be nil. defaultTimeout
@@ -64,7 +78,29 @@ func NewHandler(store *Store, kick func(ctx context.Context, id CheckoutID), def
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Handler{store: store, kick: kick, logger: logger, defaultTimeout: defaultTimeout}
+	return &Handler{store: store, kick: kick, logger: logger, defaultTimeout: defaultTimeout, kickCtx: context.Background()}
+}
+
+// BindKicks makes ctx the parent context of every kick. The service passes its
+// run context, so a shutdown cancels the kicks together with the runner. A
+// cancelled kick leaves its step as an unknown outcome, which the runner
+// resolves after the restart with the same idempotency key (Observe), so
+// cancelling is safe. Call it before the server starts.
+func (h *Handler) BindKicks(ctx context.Context) {
+	h.kickMu.Lock()
+	defer h.kickMu.Unlock()
+	h.kickCtx = ctx
+}
+
+// WaitKicks stops new kicks from starting and waits for the running ones to
+// return. The service calls it after it cancelled the kick context and before
+// it closes the gRPC connections and the database pool, so no kick is cut off
+// in the middle of a transaction by a closed connection.
+func (h *Handler) WaitKicks() {
+	h.kickMu.Lock()
+	h.kicksClosed = true
+	h.kickMu.Unlock()
+	h.kicks.Wait()
 }
 
 // Routes returns the full HTTP handler: the three API routes wrapped in the
@@ -143,7 +179,8 @@ type checkoutResponse struct {
 	PatientPayMinor *int64 `json:"patient_pay_minor"`
 	// FailureReason says why the saga compensated, or null.
 	FailureReason *string `json:"failure_reason"`
-	// Attempts counts the runner passes made on this checkout.
+	// Attempts counts the unknown outcomes of the current step; it goes back
+	// to zero when the step is decided.
 	Attempts int `json:"attempts"`
 	// DeadlineAt is when a saga still running is compensated (RFC 3339).
 	DeadlineAt string `json:"deadline_at"`
@@ -361,18 +398,32 @@ func (h *Handler) healthz(w http.ResponseWriter, _ *http.Request) {
 
 // kickAsync starts the saga for id in a goroutine, so the create request is not
 // held open while the first steps run. The goroutine gets its own context,
-// bounded by defaultTimeout, because the request context ends as soon as the
-// response is written. A panic in kick is recovered and logged here, because a
+// derived from the kick context (BindKicks) and bounded by defaultTimeout,
+// because the request context ends as soon as the response is written. The
+// goroutine is counted, so WaitKicks can wait for it at shutdown. A panic in kick is recovered and logged here, because a
 // panic in a goroutine is not caught by the request recovery and would kill the
 // process.
 func (h *Handler) kickAsync(id CheckoutID) {
+	// Register the goroutine under the lock, so WaitKicks either sees it or
+	// prevents it. A WaitGroup must not get an Add while Wait may already be
+	// running with a zero count.
+	h.kickMu.Lock()
+	if h.kicksClosed {
+		h.kickMu.Unlock()
+		return
+	}
+	parent := h.kickCtx
+	h.kicks.Add(1)
+	h.kickMu.Unlock()
+
 	go func() {
+		defer h.kicks.Done()
 		defer func() {
 			if rec := recover(); rec != nil {
 				h.logger.Error("checkout: kick panic", "id", id.String(), "panic", fmt.Sprint(rec))
 			}
 		}()
-		ctx, cancel := context.WithTimeout(context.Background(), h.defaultTimeout)
+		ctx, cancel := context.WithTimeout(parent, h.defaultTimeout)
 		defer cancel()
 		h.kick(ctx, id)
 	}()
