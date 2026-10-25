@@ -118,10 +118,15 @@ The proofs depend on these. Break one and the proof no longer applies.
    - Anything else is an unknown outcome and is retried with the same key.
    Otherwise one bad request would retry forever (S7), or a landed step
    would be skipped by compensation (S8).
-11. A stored refusal must not depend on state that is about to change.
-   Remittance answers `not_found` for a claim its projection has not seen
-   yet, and does not store that answer, so a retry with the same key is
-   decided again. (S1, design fact 2)
+11. One refusal is not stored: remittance answers `not_found` for a claim
+   its projection has not seen yet, so a retry with the same key is decided
+   again. That is safe because no saga fences on RecordRemittance. Every
+   refusal a saga can receive (claims eligibility, duplicate_fill, payments
+   refusals) MUST stay stored, and claims keeps it as a rejected row tied to
+   its key for ever: a late copy of an earlier try of the same request must
+   replay the refusal, not run after the saga finished (NoLateExec). A
+   caller who fixed the cause sends a new key. (S1, design fact 2;
+   `TestBillRefusalFencesLateCopy`)
 12. The event consumer drops only bytes that can never apply (bad JSON,
    bad ids or dates, a status that does not match the topic): they are
    terminated at once and logged as dead letters. Every other failure is

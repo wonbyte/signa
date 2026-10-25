@@ -838,3 +838,62 @@ func TestBillKeyUniqueIndex(t *testing.T) {
 		t.Fatalf("billInsertError(other) = %v, must not be errBillKeyRace", got)
 	}
 }
+
+// TestBillRefusalFencesLateCopy locks in why an eligibility refusal is stored
+// under its key and kept as a rejected row (design fact 2, NoLateExec in
+// Saga.tla). The checkout saga can retry Bill while an earlier copy of the
+// same request is still in flight. If the retry is refused and the saga
+// finishes, a late copy that arrives after the member was fixed must NOT bill
+// a paid claim that nobody will ever reverse. So the same key answers with the
+// same refusal for ever: while the key row lives (replay), and after the key
+// sweep too (the rejected row's bill_key). A fixed member is billed under a
+// new key, which is what a new checkout sends.
+func TestBillRefusalFencesLateCopy(t *testing.T) {
+	pool := svcPool(t)
+	seedMembers(t, pool)
+	svc := NewService(pool, time.Hour)
+	ctx := context.Background()
+	const key = "checkout-9:bill"
+	req := billReq("m-inactive", "NDC-LATE", day(2022, 6, 1), 2500)
+
+	first, err := svc.Bill(ctx, key, req)
+	if err != nil || !first.Rejected || first.Reason != reasonMemberInactive {
+		t.Fatalf("first Bill = %+v, %v, want rejected member_inactive", first, err)
+	}
+
+	// The member is fixed after the saga gave up.
+	if _, err := pool.Exec(ctx, `UPDATE members SET active = true WHERE member_id = 'm-inactive'`); err != nil {
+		t.Fatalf("activate member: %v", err)
+	}
+
+	steps := []struct {
+		name   string
+		before func()
+	}{
+		{"late copy while the key row lives", func() {}},
+		{"late copy after the key sweep", func() {
+			if _, err := pool.Exec(ctx, `DELETE FROM idempotency_keys WHERE key = $1`, key); err != nil {
+				t.Fatalf("sweep key: %v", err)
+			}
+		}},
+	}
+	for _, s := range steps {
+		s.before()
+		late, err := svc.Bill(ctx, key, req)
+		if err != nil {
+			t.Fatalf("%s: Bill: %v", s.name, err)
+		}
+		if !late.Rejected || late.Reason != reasonMemberInactive {
+			t.Fatalf("%s: Bill = %+v, want the stored member_inactive refusal", s.name, late)
+		}
+		if n := countRows(t, pool, `SELECT count(*) FROM claims WHERE status = 'paid'`); n != 0 {
+			t.Fatalf("%s: paid claims = %d, want 0: a late copy billed after the saga finished", s.name, n)
+		}
+	}
+
+	// A new key (a new checkout) is decided on the current member and is paid.
+	fresh, err := svc.Bill(ctx, "checkout-10:bill", req)
+	if err != nil || fresh.Rejected || fresh.Claim == nil || fresh.Claim.Status != StatusPaid {
+		t.Fatalf("new key Bill = %+v, %v, want paid", fresh, err)
+	}
+}
